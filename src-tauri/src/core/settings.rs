@@ -1,15 +1,19 @@
 use crate::core::get_app_data_dir;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tauri::AppHandle;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+// Unknown legacy fields (including customPluginDirs) are intentionally ignored.
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     /// 视频导入目录
     pub import_directory: Option<PathBuf>,
-    /// FFmpeg 路径（可选，自动检测）
+    /// FFmpeg 路径（可选，自动检测；可为可执行文件或其所在 bin 目录）
     pub ffmpeg_path: Option<PathBuf>,
+    /// FFprobe 路径（可选，显式配置优先于从 ffmpegPath 推导）
+    pub ffprobe_path: Option<PathBuf>,
     /// 缩略图生成质量 (1-100)
     pub thumbnail_quality: u8,
     /// 缩略图最大尺寸
@@ -24,8 +28,11 @@ pub struct Settings {
     pub theme: Theme,
     /// 是否启用硬件加速
     pub hardware_acceleration: bool,
-    /// 自定义插件目录
-    pub custom_plugin_dirs: Vec<PathBuf>,
+    /// 显式 Python 解释器路径（可选；绝对路径，最高优先级）
+    pub python_path: Option<PathBuf>,
+    /// 是否允许回退到系统 PATH 上的 python/python3（默认 false——
+    /// 内嵌运行时缺失时直接报错，让用户明确选择）
+    pub use_system_python: bool,
     /// 最近打开的文件列表
     pub recent_files: Vec<PathBuf>,
     /// 窗口状态
@@ -69,6 +76,7 @@ impl Default for Settings {
         Self {
             import_directory: None,
             ffmpeg_path: None,
+            ffprobe_path: None,
             thumbnail_quality: 80,
             thumbnail_max_dimension: 320,
             max_concurrent_imports: 3,
@@ -76,7 +84,8 @@ impl Default for Settings {
             language: "zh-CN".to_string(),
             theme: Theme::default(),
             hardware_acceleration: true,
-            custom_plugin_dirs: Vec::new(),
+            python_path: None,
+            use_system_python: false,
             recent_files: Vec::new(),
             window_state: None,
         }
@@ -104,9 +113,31 @@ impl Settings {
                 return Err("窗口尺寸无效".to_string());
             }
         }
+        validate_tool_path("ffmpegPath", self.ffmpeg_path.as_ref())?;
+        validate_tool_path("ffprobePath", self.ffprobe_path.as_ref())?;
+        validate_tool_path("pythonPath", self.python_path.as_ref())?;
         Ok(())
     }
 }
+
+fn validate_tool_path(field: &str, path: Option<&PathBuf>) -> Result<(), String> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if !path.is_absolute() {
+        return Err(format!("{field} 必须是绝对路径：{}", path.display()));
+    }
+    if path.as_os_str().is_empty() {
+        return Err(format!("{field} 不能为空路径"));
+    }
+    Ok(())
+}
+
+/// Serializes save/update and settings-based plugin transitions. Lock order is
+/// settings → install (if needed) → manager lifecycle → plugin/process.
+/// Plain reads stay lock-free (atomic rename), including RPC host callbacks:
+/// stopping a running process may wait for that RPC while holding this lock.
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
 const SETTINGS_FILE: &str = "settings.json";
 
@@ -115,8 +146,15 @@ fn get_settings_path(app_handle: &AppHandle) -> PathBuf {
     get_app_data_dir(app_handle).join(SETTINGS_FILE)
 }
 
+pub(crate) fn settings_lock_guard() -> std::sync::MutexGuard<'static, ()> {
+    SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 初始化设置模块
 pub fn init(app_handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = settings_lock_guard();
     let settings_path = get_settings_path(app_handle);
     if !settings_path.exists() {
         let default_settings = Settings::default();
@@ -145,9 +183,34 @@ fn save_settings_internal(
     if let Some(parent) = settings_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let content = serde_json::to_string_pretty(settings)?;
-    std::fs::write(settings_path, content)?;
-    Ok(())
+    write_settings_file(&settings_path, settings)
+}
+
+fn write_settings_file(
+    settings_path: &Path,
+    settings: &Settings,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let temporary_path = settings_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let content = serde_json::to_vec_pretty(settings)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary_path)?;
+        file.write_all(&content)?;
+        file.sync_all()?;
+        drop(file);
+        // rename replaces the destination atomically, including on Windows.
+        // Never remove the old configuration on failure.
+        std::fs::rename(&temporary_path, settings_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary_path);
+    }
+    result
 }
 
 /// 保存设置（对外暴露）
@@ -155,6 +218,7 @@ pub fn save_settings(
     app_handle: &AppHandle,
     settings: Settings,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = settings_lock_guard();
     settings
         .validate()
         .map_err(|message| -> Box<dyn std::error::Error> { message.into() })?;
@@ -169,6 +233,7 @@ pub fn update_settings<F>(
 where
     F: FnOnce(&mut Settings),
 {
+    let _guard = settings_lock_guard();
     let mut settings = load_settings(app_handle)?;
     updater(&mut settings);
     settings
@@ -191,4 +256,112 @@ pub fn add_recent_file(
         }
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_migrate_with_optional_ffprobe_and_preserve_fields() {
+        let old = r#"{"language":"en-US","thumbnailQuality":92,"customPluginDirs":[]}"#;
+        let settings: Settings = serde_json::from_str(old).unwrap();
+        assert!(settings.ffprobe_path.is_none());
+        assert!(settings.ffmpeg_path.is_none());
+        assert_eq!(settings.language, "en-US");
+        assert_eq!(settings.thumbnail_quality, 92);
+        assert_eq!(settings.thumbnail_max_dimension, 320);
+        let value = serde_json::to_value(&settings).unwrap();
+        assert!(value.get("ffprobePath").unwrap().is_null());
+        assert!(value.get("ffprobe_path").is_none());
+        let defaults: Settings = serde_json::from_str("{}").unwrap();
+        assert!(defaults.validate().is_ok());
+    }
+
+    #[test]
+    fn legacy_custom_plugin_dirs_deserialize_but_are_never_reserialized() {
+        for legacy in [
+            r#"{"customPluginDirs":["/a","b"]}"#,
+            r#"{"customPluginDirs":"not-an-array"}"#,
+            r#"{"customPluginDirs":null}"#,
+        ] {
+            let settings: Settings = serde_json::from_str(legacy).unwrap();
+            let value = serde_json::to_value(&settings).unwrap();
+            assert!(value.get("customPluginDirs").is_none());
+            assert!(value.get("custom_plugin_dirs").is_none());
+        }
+    }
+
+    #[test]
+    fn tool_paths_require_absolute_paths() {
+        let mut settings = Settings {
+            ffmpeg_path: Some(PathBuf::from("ffmpeg")),
+            ..Settings::default()
+        };
+        assert!(settings.validate().is_err());
+        settings.ffmpeg_path = None;
+        settings.ffprobe_path = Some(PathBuf::from("ffprobe"));
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn plugin_snapshot_blocks_save_through_reload_without_blocking_plain_reads() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let initial = Settings::default();
+        write_settings_file(&path, &initial).unwrap();
+        let (saving_tx, saving_rx) = mpsc::channel();
+        let (saved_tx, saved_rx) = mpsc::channel();
+        let snapshot_guard = settings_lock_guard();
+        std::thread::scope(|scope| {
+            let saver = scope.spawn(|| {
+                saving_tx.send(()).unwrap();
+                let _guard = settings_lock_guard();
+                let changed = Settings {
+                    language: "en-US".into(),
+                    ..Settings::default()
+                };
+                write_settings_file(&path, &changed).unwrap();
+                saved_tx.send(()).unwrap();
+            });
+            saving_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(saved_rx.try_recv().is_err());
+            // RPC host services may still read atomically persisted settings
+            // while stop waits for their process lock; these reads must not lock.
+            let snapshot: Settings =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(snapshot.language, "zh-CN");
+            // This release represents the end of activation + reload + cleanup.
+            drop(snapshot_guard);
+            saver.join().unwrap();
+            saved_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let saved: Settings = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.language, "en-US");
+    }
+
+    #[test]
+    fn atomic_settings_file_replaces_existing_and_cleans_failed_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        write_settings_file(&path, &settings).unwrap();
+        settings.language = "en-US".to_string();
+        write_settings_file(&path, &settings).unwrap();
+        let loaded: Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded.language, "en-US");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // A destination directory cannot be replaced; keep it and remove only the temporary file.
+        let blocked = dir.path().join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+        let original = blocked.join("existing-data");
+        std::fs::write(&original, b"preserve").unwrap();
+        assert!(write_settings_file(&blocked, &settings).is_err());
+        assert_eq!(std::fs::read(original).unwrap(), b"preserve");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }

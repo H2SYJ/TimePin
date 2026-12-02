@@ -1,5 +1,7 @@
 # TimePin（时签）项目介绍
 
+> **当前状态**：M5 打磨阶段。Tauri 2 + React 桌面应用骨架已实现，核心功能（导入/打点/伴随文件/流复制导出/插件系统）可用。详见 [架构文档](docs/architecture.md) 与 [插件协议](docs/plugin-protocol.md)。
+
 ## 1. 项目一句话
 
 TimePin 是一款桌面端**视频自动打标与片段导出工具**：用户导入录制好的 MP4，软件通过**可插拔的自动打标规则**（含游戏 GUI 视觉识别）在时间轴上生成标注点/区间，并**不修改原视频**，而是生成与 MP4 同名的外部伴随文件，使 **PotPlayer 可直接读取章节**、**Premiere Pro 可导入时间线标记**，同时支持按标注区间**高效导出视频片段**。
@@ -92,7 +94,7 @@ TimePin 的目标是成为**打标规则可插拔、识别结果跨软件可见�
 - **通信**：Tauri IPC（前端 ↔ Rust）；Rust ↔ Sidecar 用 JSON-RPC/stdio；进度通过 Tauri event 推送到前端。
 - **视频处理**：FFmpeg CLI（流复制导出、抽帧）；OpenCV/ONNX 在 Sidecar 内。
 - **插件底座**：评估 tauron 的插件隔离与 ACL 能力；若不采用，自研基于 Sidecar 的进程级插件管理器。
-- **打包**：Tauri bundler；Sidecar 以外部二进制随包分发；Python 插件可用 PyInstaller 打包或要求用户安装运行时（优先打包）。
+- **打包**：Tauri bundler；Sidecar 以外部二进制随包分发；Python 解释器通过 `bundle.resources` 内嵌分发（`runtime/python/`），用户无需安装系统 Python。插件依赖在各自的隔离 venv 中自动安装。
 
 ## 8. 关键数据流
 
@@ -135,3 +137,221 @@ TimePin 的目标是成为**打标规则可插拔、识别结果跨软件可见�
 - `video.txt` 与 `video.csv` 生成器及格式校验。
 - 片段导出队列与进度反馈。
 - 项目 README、架构说明、插件开发指南。
+
+---
+## 13. 环境准备与首次安装
+
+### 13.1 前置依赖检查
+
+| 工具 | 版本要求 | 检查命令 | 说明 |
+|------|----------|----------|------|
+| **Node.js** | >= 18.0 | `node --version` | 前端构建运行时 |
+| **pnpm** | >= 9.0 | `pnpm --version` | 包管理器（项目锁定 pnpm@9.7.0） |
+| **Rust** | >= 1.80 | `rustc --version` | Tauri 后端编译 |
+| **Cargo** | >= 1.80 | `cargo --version` | Rust 包管理器 |
+| **WebView2** | Windows 10/11 自带 | 无需检查 | Tauri 运行时依赖（Windows） |
+| **Git** | 任意现代版本 | `git --version` | 版本控制 |
+
+> **Windows 额外依赖**：确保已安装 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)（Windows 10 2004+ 通常已预装）。
+
+### 13.2 完整安装流程（从零到可运行）
+
+```bash
+# 1. 克隆仓库
+git clone https://github.com/H2SYJ/TimePin.git
+cd TimePin
+
+# 2. 切换到开发主分支
+git checkout beta          # 日常开发基于 beta；main 用于发布
+
+# 3. 安装前端依赖（首次约 2-5 分钟）
+pnpm install
+
+# 首次构建前（包括直接执行 cargo build/test）：准备真实的内嵌解释器。
+# 使用构建机 Python 3.11.5+；它仅负责下载和校验，不会被复制到应用中。
+python -I scripts/prepare_runtime.py
+
+# 4. （可选）验证 Rust 工具链
+cd src-tauri
+cargo check          # 快速类型检查，不生成二进制
+cd ..
+
+# 5. 构建 Debug 版本（首次编译约 3-10 分钟，生成可执行文件）
+cd src-tauri
+cargo build          # 生成 src-tauri/target/debug/timepin.exe
+
+# 6. 启动开发模式（二选一）
+# 方式 A：前端热重载开发（推荐，UI 改动即时生效）
+pnpm dev             # → 浏览器打开 http://localhost:5173
+
+# 方式 B：Tauri 全栈开发模式（前端热重载 + Rust 后端）
+pnpm tauri dev       # 自动启动 Vite + 编译运行 Rust
+```
+
+### 13.3 首次验证清单
+
+```bash
+# ✅ 前端服务正常
+curl http://localhost:5173/          # 返回 HTML 页面
+
+# ✅ Rust 可执行文件正常
+./src-tauri/target/debug/timepin.exe # 启动桌面窗口
+
+# ✅ 生产构建正常
+pnpm build                           # TypeScript 编译 + Vite 打包
+pnpm tauri build                     # 生成 release 安装包
+```
+
+### 13.4 常见问题排查
+
+| 问题 | 排查命令 | 解决方案 |
+|------|----------|----------|
+| `pnpm install` 超时 | `pnpm config list` | 检查网络代理 / 换用国内镜像源 |
+| `cargo build` 失败 | `cargo clean && cargo build` | 清理缓存后重试；检查 Rust 版本 |
+| `timepin.exe` 启动白屏 | `pnpm dev` 后 F12 查看 Console | 检查 Vite 是否正常运行在 5173 端口 |
+| Tauri 图标缺失 | `ls src-tauri/icons/` | 运行 `pnpm tauri icon` 自动生成 |
+| NSIS 打包 `File: failed opening file` | `python -I scripts/check_build_paths.py` | NSIS 不感知长路径，检出根过深导致被打包文件路径 ≈260 字符失败；改用 `C:\tp` 等短根目录，详见 [发布流程](docs/releasing.md) |
+| 端口 5173 被占用 | `netstat -ano \| findstr 5173` | 结束占用进程或修改 `vite.config.ts` 端口 |
+
+### 13.5 开发环境推荐配置
+
+```json
+// .vscode/settings.json (推荐)
+{
+  "rust-analyzer.cargo.buildScripts.enable": true,
+  "typescript.preferences.importModuleSpecifier": "relative",
+  "editor.formatOnSave": true,
+  "editor.defaultFormatter": "esbenp.prettier-vscode"
+}
+```
+
+```json
+// .vscode/extensions.json (推荐安装)
+{
+  "recommendations": [
+    "rust-lang.rust-analyzer",
+    "esbenp.prettier-vscode",
+    "dbaeumer.vscode-eslint",
+    "bradlc.vscode-tailwindcss",
+    "tauri-apps.tauri-vscode"
+  ]
+}
+```
+
+---
+
+## 14. 开发快速看效果指南
+
+### 14.1 三种运行模式对比
+
+| 模式 | 命令 | 启动速度 | 热重载 | 适用场景 |
+|------|------|----------|--------|----------|
+| **前端热重载开发** | `pnpm dev` | ~3 秒 | ✅ 毫秒级 (React Fast Refresh) | 纯 UI 调整、组件开发、样式调试、页面布局 |
+| **Tauri 开发模式** | `pnpm tauri dev` | ~30-60 秒 | 前端 ✅ / Rust 需重编译 | 全栈联调、IPC 测试、插件系统调试、原生 API 验证 |
+| **Debug 可执行文件** | `src-tauri/target/debug/timepin.exe` | ~1 秒 | ❌ 无 | 快速验证构建产物、演示、集成测试、Rust 逻辑验证 |
+
+> ⚠️ **Windows 打包注意**：NSIS 不感知长路径。请在短根目录（如 `C:\tp`）检出构建；打包前可运行 `python -I scripts/check_build_paths.py` 验证路径预算，详见[发布流程](docs/releasing.md)。
+
+### 14.2 推荐日常开发流程
+
+```bash
+# 终端 1：启动前端热重载（主力开发，90% 场景）
+pnpm dev
+# → 浏览器打开 http://localhost:5173
+# → 保存代码自动热更新，保持交互状态不丢失
+
+# 终端 2：需要 Rust 改动时，增量编译 + 运行
+cd src-tauri && cargo build  # 增量编译约 5-15 秒
+../src-tauri/target/debug/timepin.exe
+```
+
+### 14.3 关键文件修改后的生效方式
+
+| 文件类型 | 示例路径 | 生效方式 |
+|----------|----------|----------|
+| **前端组件/页面/Hooks** | `src/features/**/*.tsx` | `pnpm dev` 自动热重载 |
+| **样式** | `src/**/*.css`, `tailwind.config.js` | `pnpm dev` 自动热重载 |
+| **类型定义** | `src/types/index.ts` | `pnpm dev` 自动重载 (可能需重启 TS 服务) |
+| **Rust 核心逻辑/命令/IPC** | `src-tauri/src/**/*.rs` | `cargo build` + 重启 `timepin.exe` |
+| **Rust 依赖** | `src-tauri/Cargo.toml` | `cargo build` (首次较慢，后续增量) |
+| **Tauri 配置** | `src-tauri/tauri.conf.json` | `cargo build` + 重启 `timepin.exe` |
+
+### 14.4 常用调试命令速查
+
+```bash
+# ===== 前端 =====
+pnpm dev                    # 启动 Vite 开发服务器 (http://localhost:5173)
+pnpm build                  # 生产构建检查 (tsc + vite build)
+pnpm test                   # 运行前端单元测试
+pnpm lint                   # ESLint 检查
+pnpm format                 # Prettier 格式化
+
+# ===== Rust 后端 =====
+cd src-tauri
+cargo check                 # 快速类型检查 (不生成二进制，最快)
+cargo build                 # Debug 构建 (增量编译快)
+cargo build --release       # Release 构建 (优化后，用于性能测试)
+cargo test                  # 运行 Rust 单元/集成测试
+cargo tauri dev             # Tauri 全栈开发模式 (前端热重载 + Rust)
+cargo tauri build           # 生成安装包
+
+# ===== 完整应用运行 =====
+./src-tauri/target/debug/timepin.exe      # Debug 版本 (含调试符号)
+./src-tauri/target/release/timepin.exe    # Release 版本 (最优性能)
+
+# ===== 清理缓存 =====
+cargo clean                 # 清理 Rust 构建缓存
+pnpm store prune            # 清理 pnpm 存储缓存
+rm -rf node_modules dist    # 清理前端依赖和构建产物
+```
+
+### 14.5 调试技巧
+
+| 场景 | 方法 |
+|------|------|
+| **看 UI 变化** | `pnpm dev` + 浏览器 `http://localhost:5173`，保存即刷新 |
+| **调试前端逻辑** | 浏览器 F12 开发者工具 → Console/Sources/React DevTools |
+| **调试 IPC/后端逻辑** | `pnpm tauri dev` 或运行 `timepin.exe`，F12 查看 Console 与 Network |
+| **调试 Rust 代码** | VS Code 安装 `rust-analyzer` + `CodeLLDB`，Attach 到 `timepin.exe` 进程断点调试 |
+| **查看 Rust 日志** | 终端直接显示 `println!`/`log::info!` 输出；或设置 `RUST_LOG=debug` |
+| **验证构建产物** | `pnpm tauri build` 生成 `src-tauri/target/release/bundle/` 下的安装包 |
+
+### 14.6 端口冲突处理
+
+```bash
+# 如果遇到 "Port 5173 is already in use"
+# Windows:
+netstat -ano | findstr 5173
+taskkill /PID <PID> /F
+
+# Linux/macOS:
+lsof -i :5173
+kill -9 <PID>
+```
+
+---
+
+> 💡 **核心原则**：90% 的 UI 开发只需 `pnpm dev` + 浏览器，保存即刷新，毫秒级反馈。
+> 只有涉及 **Rust 侧逻辑（IPC、文件操作、插件管理、FFmpeg 调用）** 时才需要 `cargo build` + 运行 `timepin.exe`。
+
+### 全局快捷键
+
+| 快捷键 | 操作 |
+|---|---|
+| `Ctrl+O` / `Cmd+O` | 导入视频 |
+| `Ctrl+,` / `Cmd+,` | 设置 |
+| `1` `2` `3` `4` | 切换到媒体库 / 标注 / 插件 / 设置页 |
+
+*快捷键在输入框内不触发。*
+
+### 插件目录与升级提示
+
+插件发现、导入与 GitHub 安装统一使用 **`<exe_dir>/plugins`**（TimePin 可执行文件同目录），启动时自动创建，无需在设置中配置。开发态不再自动扫描仓库根目录的 `plugins/`，请复制所需插件到实际 debug/release 可执行文件旁。
+
+**升级注意：旧应用数据目录与自定义目录不再扫描，不会自动搬迁。** 请先备份并复制完整插件及其共享文件到新目录，再点「重新加载」；同名插件先备份再处理。详细操作及 macOS/Linux 部署限制见[插件导入与迁移说明](docs/plugin-import.md#旧版本迁移破坏性变更)与 [CHANGELOG](CHANGELOG.md)。
+
+### 文档
+
+- [架构说明](docs/architecture.md) — 分层、模块职责、数据流、缺口
+- [插件协议](docs/plugin-protocol.md) — PluginManifest / PluginResult / JSON-RPC 协议
+- [发布流程](docs/releasing.md) — 签名更新器、密钥配置、草稿 Release 与人工发布边界

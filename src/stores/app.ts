@@ -1,12 +1,15 @@
 import { create } from 'zustand';
+import { applyTheme as applyDocumentTheme } from '@/lib/theme';
 import { api } from '@/lib/ipc';
+import { useUpdateStore } from '@/stores/updater';
 import type { Settings, Theme, VideoInfo } from '@/types';
 
-type Page = 'library' | 'plugins' | 'settings';
+type Page = 'library' | 'marks' | 'plugins' | 'settings';
 
 const defaultSettings: Settings = {
   importDirectory: null,
   ffmpegPath: null,
+  ffprobePath: null,
   thumbnailQuality: 80,
   thumbnailMaxDimension: 320,
   maxConcurrentImports: 3,
@@ -14,23 +17,14 @@ const defaultSettings: Settings = {
   language: 'zh-CN',
   theme: 'system',
   hardwareAcceleration: true,
-  customPluginDirs: [],
+  pythonPath: null,
+  useSystemPython: false,
   recentFiles: [],
   windowState: null,
 };
 
-function systemPrefersDark(): boolean {
-  return typeof window !== 'undefined'
-    && typeof window.matchMedia === 'function'
-    && window.matchMedia('(prefers-color-scheme: dark)').matches;
-}
-
 function applyTheme(theme: Theme): void {
-  if (typeof document === 'undefined') return;
-  document.documentElement.classList.toggle(
-    'dark',
-    theme === 'dark' || (theme === 'system' && systemPrefersDark()),
-  );
+  applyDocumentTheme(theme);
 }
 
 interface AppState {
@@ -50,6 +44,7 @@ interface AppState {
   importPaths: (paths: string[]) => Promise<void>;
   deleteVideo: (id: string) => Promise<void>;
   updateSettings: (settings: Settings) => Promise<boolean>;
+  mergeInstalledToolPaths: (paths: Pick<Settings, 'ffmpegPath' | 'ffprobePath'>) => void;
   clearNotice: () => void;
   clearError: () => void;
 }
@@ -109,25 +104,36 @@ export const useAppStore = create<AppState>((set, get) => ({
   async importPaths(paths) {
     if (paths.length === 0) return;
     set({ importing: true, error: null, notice: null });
+    const workToken = useUpdateStore.getState().beginWork('import');
     const failures: string[] = [];
     let imported = 0;
     let skipped = 0;
+    const maxConcurrent = Math.max(1, get().settings.maxConcurrentImports || 1);
 
     try {
-      for (const path of paths) {
-        try {
-          const result = await api.importVideo(path);
-          if (!result.success) {
-            failures.push(`${path}: ${result.error ?? '导入失败'}`);
-          } else if (result.skipped) {
-            skipped += 1;
-          } else {
-            imported += 1;
+      // 有界并发导入：消费 settings.maxConcurrentImports，
+      // 避免全部串行（慢）或无界并行（磁盘 IO 风暴）。
+      const queue = [...paths];
+      const workers = Array.from({ length: Math.min(maxConcurrent, queue.length) }, () =>
+        (async () => {
+          while (queue.length > 0) {
+            const path = queue.shift()!;
+            try {
+              const result = await api.importVideo(path);
+              if (!result.success) {
+                failures.push(`${path}: ${result.error ?? '导入失败'}`);
+              } else if (result.skipped) {
+                skipped += 1;
+              } else {
+                imported += 1;
+              }
+            } catch (error) {
+              failures.push(`${path}: ${String(error)}`);
+            }
           }
-        } catch (error) {
-          failures.push(`${path}: ${String(error)}`);
-        }
-      }
+        })(),
+      );
+      await Promise.all(workers);
       await get().refreshVideos();
       const parts = [`已导入 ${imported} 个视频`];
       if (skipped > 0) parts.push(`跳过 ${skipped} 个重复项`);
@@ -139,6 +145,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
     } catch (error) {
       set({ importing: false, error: String(error) });
+    } finally {
+      useUpdateStore.getState().endWork(workToken);
     }
   },
 
@@ -154,7 +162,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   async updateSettings(settings) {
-    set({ error: null });
+    set({ error: null, notice: null });
     try {
       await api.saveSettings(settings);
       applyTheme(settings.theme);
@@ -164,6 +172,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ error: String(error) });
       return false;
     }
+  },
+
+  // 安装命令已在后端持久化。这里只合并返回的两个字段，绝不覆盖其它设置。
+  mergeInstalledToolPaths(paths) {
+    set((state) => ({ settings: { ...state.settings, ffmpegPath: paths.ffmpegPath, ffprobePath: paths.ffprobePath } }));
   },
 
   clearNotice() {
