@@ -107,6 +107,11 @@ jobs:
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: python -I scripts/release.py check --release --override .release-updater.json
+      # NSIS cannot open bundled paths >= 260 chars; fail fast on deep roots
+      # before the long compile instead of dying inside makensis.
+      - name: Check bundled path budget (Windows)
+        if: runner.os == 'Windows'
+        run: python -I scripts/check_build_paths.py --target ${{ matrix.target }}
       # No tauri-action releaseId/tagName: parallel jobs must never mutate a release/latest.json.
       - name: Build signed Tauri installers and updater artifacts
         env:

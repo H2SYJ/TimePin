@@ -22,6 +22,16 @@ TimePin 使用 Tauri 官方 Updater 与 Process 插件提供应用内更新。�
 
 脚本用下载的解释器创建临时 venv，检查 pip 和 `sys.base_prefix`，成功才将其移入 `runtime/python/`。不覆盖已有目录；重置时先将原目录移出 `runtime/`。Windows 构建后运行 `python -I scripts/prepare_runtime.py --verify src-tauri/target/debug/runtime/python`，检查的是应用旁的实际资源而非 PATH 中的 Python。正式 Windows 流水线也对 release 输出执行此检查。Linux/macOS 使用分发中的 `bin/python3`。
 
+## Windows 打包必须使用短检出根目录
+
+NSIS 不是长路径感知的：makensis 打开任何一个绝对路径达到约 260 字符的被打包文件就会以 `File: failed opening file` 失败。最长来源是 `runtime/python/Lib/.../__pycache__/*.pyc` 这类深层 `.pyc`，因此**是否能打包取决于检出根目录长度**，而不是代码内容。本地或自托管 runner 上使用短根目录（例如 `C:\tp`）；在深目录中运行打包前先执行：
+
+```sh
+python -I scripts/check_build_paths.py --target x86_64-pc-windows-msvc
+```
+
+该脚本实测 `runtime/` 与 `plugins/` 映射到 `src-tauri/target/<target>/release/` 后的真实长度，列出超限文件并给出当前根目录允许的最大字符数；未准备 `runtime/` 时跳过相应检查。Windows CI 在 `pnpm tauri build` 之前运行同一命令，路径预算不足时在编译前失败，而不是等 makensis 在数小时后报错。GitHub 托管 `windows-2022` 的默认工作目录（`D:\a\TimePin\TimePin`）有足够余量；迁移到自托管 runner 时把检出放到短路径，或按脚本输出的上限约束 `$RUNNER_WORKDIR`。
+
 ## 流水线结构
 
 ```

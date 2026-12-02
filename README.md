@@ -212,6 +212,7 @@ pnpm tauri build                     # 生成 release 安装包
 | `cargo build` 失败 | `cargo clean && cargo build` | 清理缓存后重试；检查 Rust 版本 |
 | `timepin.exe` 启动白屏 | `pnpm dev` 后 F12 查看 Console | 检查 Vite 是否正常运行在 5173 端口 |
 | Tauri 图标缺失 | `ls src-tauri/icons/` | 运行 `pnpm tauri icon` 自动生成 |
+| NSIS 打包 `File: failed opening file` | `python -I scripts/check_build_paths.py` | NSIS 不感知长路径，检出根过深导致被打包文件路径 ≈260 字符失败；改用 `C:\tp` 等短根目录，详见 [发布流程](docs/releasing.md) |
 | 端口 5173 被占用 | `netstat -ano \| findstr 5173` | 结束占用进程或修改 `vite.config.ts` 端口 |
 
 ### 13.5 开发环境推荐配置
@@ -250,6 +251,8 @@ pnpm tauri build                     # 生成 release 安装包
 | **前端热重载开发** | `pnpm dev` | ~3 秒 | ✅ 毫秒级 (React Fast Refresh) | 纯 UI 调整、组件开发、样式调试、页面布局 |
 | **Tauri 开发模式** | `pnpm tauri dev` | ~30-60 秒 | 前端 ✅ / Rust 需重编译 | 全栈联调、IPC 测试、插件系统调试、原生 API 验证 |
 | **Debug 可执行文件** | `src-tauri/target/debug/timepin.exe` | ~1 秒 | ❌ 无 | 快速验证构建产物、演示、集成测试、Rust 逻辑验证 |
+
+> ⚠️ **Windows 打包注意**：NSIS 不感知长路径。请在短根目录（如 `C:\tp`）检出构建；打包前可运行 `python -I scripts/check_build_paths.py` 验证路径预算，详见[发布流程](docs/releasing.md)。
 
 ### 14.2 推荐日常开发流程
 

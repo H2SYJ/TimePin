@@ -19,6 +19,11 @@ SPEC = importlib.util.spec_from_file_location("release", ROOT / "scripts" / "rel
 release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
 
+PATH_SPEC = importlib.util.spec_from_file_location(
+    "check_build_paths", ROOT / "scripts" / "check_build_paths.py")
+check_build_paths = importlib.util.module_from_spec(PATH_SPEC)
+PATH_SPEC.loader.exec_module(check_build_paths)
+
 
 def key_fixture(comment="untrusted comment: tauri"):
     # Tauri/minisign public key text, base64-wrapped as updater config expects.
@@ -144,6 +149,30 @@ class ContractTests(unittest.TestCase):
         self.assertEqual({item["os"] for item in release.TARGETS},
                          {"windows-2022", "ubuntu-22.04", "macos-15", "macos-15-intel"})
         self.assertEqual(len({item["target"] for item in release.TARGETS}), 4)
+
+
+class WindowsPathBudgetTests(unittest.TestCase):
+    def test_bundled_paths_measured_against_target_staging(self):
+        root = Path(tempfile.mkdtemp(prefix="timepin-paths-"))
+        self.addCleanup(shutil.rmtree, root)
+        deep = root / "runtime" / "python" / "Lib" / "__pycache__"
+        deep.mkdir(parents=True)
+        (deep / "a.cpython-311.pyc").write_bytes(b"x")
+        (root / "plugins" / "demo").mkdir(parents=True)
+        (root / "plugins" / "demo" / "manifest.json").write_text("{}")
+        scanned, worst = check_build_paths.bundled_files(
+            root, "x86_64-pc-windows-msvc", check_build_paths.MAX_PATH)
+        self.assertEqual(set(scanned), {"runtime", "plugins"})
+        self.assertEqual(worst, [])
+        # A path beyond the NSIS budget must be reported, not silently bundled.
+        _, worst = check_build_paths.bundled_files(
+            root, "x86_64-pc-windows-msvc", len(root.as_posix()) + 40)
+        self.assertTrue(any("a.cpython-311.pyc" in p for p in worst))
+        # Missing resource dirs (runtime not yet prepared) scan as skipped.
+        empty = Path(tempfile.mkdtemp(prefix="timepin-paths-empty-"))
+        self.addCleanup(shutil.rmtree, empty)
+        self.assertEqual(check_build_paths.bundled_files(
+            empty, "x86_64-pc-windows-msvc", 259), ([], []))
 
 
 @unittest.skipUnless(shutil.which("minisign"), "minisign verifier not installed")
