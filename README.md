@@ -169,6 +169,10 @@ git checkout beta          # 日常开发基于 beta；main 用于发布
 # 3. 安装前端依赖（首次约 2-5 分钟）
 pnpm install
 
+# 首次构建前（包括直接执行 cargo build/test）：准备真实的内嵌解释器。
+# 使用构建机 Python 3.11.5+；它仅负责下载和校验，不会被复制到应用中。
+python -I scripts/prepare_runtime.py
+
 # 4. （可选）验证 Rust 工具链
 cd src-tauri
 cargo check          # 快速类型检查，不生成二进制

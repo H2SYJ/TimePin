@@ -261,7 +261,7 @@ fn bundled_python_from_exe(app: &AppHandle) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "python.exe"
     } else {
-        "python"
+        "bin/python3"
     };
     // 优先 Tauri resource_dir（bundle 分发的标准位置）
     if let Ok(resource_dir) = app.path().resource_dir() {

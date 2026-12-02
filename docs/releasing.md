@@ -16,6 +16,12 @@ TimePin 使用 Tauri 官方 Updater 与 Process 插件提供应用内更新。�
 
 `check --release` 还会校验三处版本字段一致（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`）、`productName`/`identifier` 未漂移、更新器 endpoint 指向 `https://github.com/H2SYJ/TimePin/releases/latest/download/latest.json`、主窗口 `label` 为 `main`、以及 `v{version}` tag/Release 尚不存在（不覆盖已发布的 feed）。
 
+## 插件解释器：本地和 CI 使用同一份资源
+
+从干净检出运行 `python -I scripts/prepare_runtime.py`，再执行 `cargo build/test` 或 `pnpm tauri build`。构建机需 Python 3.11.5+；它只执行准备脚本，不是发给用户的解释器。脚本按原生主机架构选择 [Astral python-build-standalone 20261201](https://github.com/astral-sh/python-build-standalone/releases/tag/20261201) 的 CPython 3.11.18 `install_only.tar.gz`（Windows x64、Linux glibc x64、macOS Intel/ARM）。不支持交叉打包。各归档的 SHA-256 固定在 `scripts/prepare_runtime.py`，解包前校验；归档内的许可证随资源保留。离线构建可用 `--archive <本地归档>`，校验完全相同。
+
+脚本用下载的解释器创建临时 venv，检查 pip 和 `sys.base_prefix`，成功才将其移入 `runtime/python/`。不覆盖已有目录；重置时先将原目录移出 `runtime/`。Windows 构建后运行 `python -I scripts/prepare_runtime.py --verify src-tauri/target/debug/runtime/python`，检查的是应用旁的实际资源而非 PATH 中的 Python。正式 Windows 流水线也对 release 输出执行此检查。Linux/macOS 使用分发中的 `bin/python3`。
+
 ## 流水线结构
 
 ```
