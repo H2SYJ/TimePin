@@ -29,6 +29,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # The cryptographic contract test must actually run here; without a
+      # verifier installed it silently skips and the format regressions hide.
+      - name: Install minisign verifier for the contract tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
       - name: Release contract tests
         run: python -I scripts/test_release.py
       - name: Check main, versions and signing configuration before any build

@@ -180,14 +180,18 @@ class CryptographicVerificationTests(unittest.TestCase):
     def test_verification_rejects_tampered_artifact(self):
         directory = Path(tempfile.mkdtemp(prefix="timepin-minisign-"))
         self.addCleanup(shutil.rmtree, directory)
-        keys = subprocess.run(["minisign", "-G", "-p", str(directory / "key.pub"),
-                               "-s", str(directory / "key"), "-W"], check=True)
+        subprocess.run(["minisign", "-G", "-p", str(directory / "key.pub"),
+                        "-s", str(directory / "key"), "-W"],
+                       check=True, stdout=subprocess.DEVNULL)
         artifact = directory / "artifact.bin"
         artifact.write_bytes(b"release payload")
         subprocess.run(["minisign", "-S", "-m", str(artifact), "-s", str(directory / "key")],
                        check=True, stdout=subprocess.DEVNULL)
-        signature = directory / "artifact.bin.minisig"
-        signature.rename(directory / "artifact.bin.sig")
+        # Tauri .sig files wrap the raw .minisig text in outer base64; a plain
+        # rename would be rejected by signature_text before any tamper check.
+        raw_signature = (directory / "artifact.bin.minisig").read_bytes()
+        (directory / "artifact.bin.sig").write_text(
+            base64.b64encode(raw_signature).decode() + "\n", encoding="utf-8")
         public = base64.b64encode((directory / "key.pub").read_bytes()).decode()
         release.verify_signature(artifact, directory / "artifact.bin.sig",
                                  release.public_key_text(public))

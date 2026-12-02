@@ -77,4 +77,4 @@ draft-release (ubuntu, contents:write)
 
 ## 测试
 
-`python -I scripts/test_release.py` 用临时目录跑完整契约测试：版本/身份/endpoint/主窗口 label 守卫、公钥格式校验（拒绝文件路径与空值）、构建覆盖只改 `pubkey`+`createUpdaterArtifacts`、缺失/重复产物拒绝、缺失 minisign 时失败关闭且不写 `latest.json`、四平台 runner/target 固定。CI 预检 job 在每个 Release 运行前自动执行这些测试。
+`python -I scripts/test_release.py` 用临时目录跑完整契约测试：版本/身份/endpoint/主窗口 label 守卫、公钥格式校验（拒绝文件路径与空值）、构建覆盖只改 `pubkey`+`createUpdaterArtifacts`、缺失/重复产物拒绝、缺失 minisign 时失败关闭且不写 `latest.json`、四平台 runner/target 固定。安装 minisign（如 `scoop install minisign` / `sudo apt-get install minisign`）后还会真实生成密钥对并按 Tauri 格式（外层 Base64 包装 `.minisig`）验签：原件必须通过与篡改件必须被拒绝两项断言。**CI 预检已安装 minisign，该用例在流水线不得处于跳过状态**；预检 job 在每个 Release 运行前自动执行这些测试。
