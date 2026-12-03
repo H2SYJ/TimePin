@@ -12,6 +12,7 @@
 - recognize.detect  → 目标检测
 - recognize.preview  → 调试预览帧
 - recognize.roi.save / roi.load / roi.list  → ROI 管理
+- recognize.template.save / template.list / template.delete  → 模板图片管理
 - shutdown    → 返回 {} 后进程退出
 """
 
@@ -21,9 +22,8 @@ import io
 import json
 import os
 import sys
-import traceback
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import cv2
 import numpy as np
@@ -32,22 +32,22 @@ import numpy as np
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
-from recognition import (
+# noqa: E402 —— 上面的 stdout/stderr 重包装必须先于 recognition 导入执行
+from recognition import (  # noqa: E402
     PROTOCOL_VERSION,
     SERVICE_NAME,
-    Rect,
-    TemplateMatchResult,
-    OcrResult,
     DetectionResult,
-    PreviewFrame,
-    TemplateMatcher,
-    OcrEngine,
     ObjectDetector,
+    OcrEngine,
+    OcrResult,
+    Rect,
     RoiManager,
-    extract_frame,
-    extract_frames_range,
-    encode_image_base64,
+    TemplateManager,
+    TemplateMatcher,
+    TemplateMatchResult,
     draw_overlays,
+    encode_image_base64,
+    extract_frame,
 )
 
 SERVICE_VERSION = "0.1.0"
@@ -57,16 +57,46 @@ _template_matcher = TemplateMatcher()
 _ocr_engine = OcrEngine()
 _object_detector = ObjectDetector()
 _roi_manager = None  # 延迟初始化
+_template_manager = None  # 延迟初始化
+_loaded_templates = set()  # 已加载进 matcher 的模板名（避免重复 IO）
 _cancelled = False
 
 
-def _write(message: Dict[str, Any]) -> None:
+def _get_roi_manager() -> RoiManager:
+    global _roi_manager
+    if _roi_manager is None:
+        _roi_manager = RoiManager(os.path.join(os.path.dirname(__file__), "rois"))
+    return _roi_manager
+
+
+def _get_template_manager() -> TemplateManager:
+    global _template_manager
+    if _template_manager is None:
+        _template_manager = TemplateManager(os.path.join(os.path.dirname(__file__), "templates"))
+    return _template_manager
+
+
+def _ensure_template_loaded(name: str) -> bool:
+    """按需把模板目录中的 PNG 加载进 matcher；已加载过的直接命中。"""
+    if name in _loaded_templates:
+        return True
+    manager = _get_template_manager()
+    path = manager.path_for(name)
+    if not os.path.exists(path):
+        return False
+    if not _template_matcher.load_template(name, path):
+        return False
+    _loaded_templates.add(name)
+    return True
+
+
+def _write(message: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 
-def respond(request_id: Any, result: Any = None, error: Optional[Dict[str, Any]] = None) -> None:
-    msg: Dict[str, Any] = {"jsonrpc": "2.0", "id": request_id}
+def respond(request_id: Any, result: Any = None, error: dict[str, Any] | None = None) -> None:
+    msg: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id}
     if error is not None:
         msg["error"] = error
     else:
@@ -74,11 +104,11 @@ def respond(request_id: Any, result: Any = None, error: Optional[Dict[str, Any]]
     _write(msg)
 
 
-def notify(method: str, params: Dict[str, Any]) -> None:
+def notify(method: str, params: dict[str, Any]) -> None:
     _write({"jsonrpc": "2.0", "method": method, "params": params})
 
 
-def progress(task_id: str, value: float, message: Optional[str] = None) -> None:
+def progress(task_id: str, value: float, message: str | None = None) -> None:
     notify("progress", {"taskId": task_id, "progress": max(0.0, min(1.0, value)), "message": message})
 
 
@@ -88,7 +118,7 @@ def log(task_id: str, message: str, level: str = "info") -> None:
 
 # ==================== 方法处理器 ====================
 
-def handle_initialize() -> Dict[str, Any]:
+def handle_initialize() -> dict[str, Any]:
     return {
         "protocolVersion": PROTOCOL_VERSION,
         "serviceName": SERVICE_NAME,
@@ -105,7 +135,7 @@ def handle_initialize() -> Dict[str, Any]:
     }
 
 
-def handle_template_match(params: Dict[str, Any]) -> Dict[str, Any]:
+def handle_template_match(params: dict[str, Any]) -> dict[str, Any]:
     global _cancelled
     _cancelled = False
 
@@ -123,6 +153,10 @@ def handle_template_match(params: Dict[str, Any]) -> Dict[str, Any]:
     if not template_name:
         return {"error": "templateName 不能为空"}
 
+    if not _ensure_template_loaded(template_name):
+        return {"error": f"模板不存在或图片加载失败: {template_name}"
+                "（可通过「保存模板」从视频帧裁剪创建）"}
+
     roi = Rect(**roi_data) if roi_data else None
 
     log(task_id, f"开始模板匹配: {template_name} @ {video_path}")
@@ -138,7 +172,7 @@ def handle_template_match(params: Dict[str, Any]) -> Dict[str, Any]:
         duration = total_frames / fps if fps > 0 else 0
         timestamps = np.linspace(0, duration, min(max_frames, max(1, int(duration * 2)))).tolist()
 
-    all_matches: List[TemplateMatchResult] = []
+    all_matches: list[TemplateMatchResult] = []
 
     for i, ts in enumerate(timestamps):
         if _cancelled:
@@ -167,7 +201,7 @@ def handle_template_match(params: Dict[str, Any]) -> Dict[str, Any]:
     return {"matches": all_matches}
 
 
-def handle_ocr(params: Dict[str, Any]) -> Dict[str, Any]:
+def handle_ocr(params: dict[str, Any]) -> dict[str, Any]:
     global _cancelled
     _cancelled = False
 
@@ -185,6 +219,14 @@ def handle_ocr(params: Dict[str, Any]) -> Dict[str, Any]:
 
     log(task_id, f"开始 OCR 识别: {video_path}")
 
+    # 懒初始化：首次使用时按 lang 初始化引擎，失败则给出可读缺包提示。
+    if _ocr_engine.engine_type == "none":
+        _ocr_engine.initialize({"lang": lang or "ch"})
+    if _ocr_engine.engine_type == "none":
+        return {"error": "OCR 引擎不可用：识别服务缺少 paddleocr / pytesseract 依赖。"
+                "请在识别服务 Python 环境中安装 paddleocr（推荐，中文效果好），"
+                "或 pytesseract（另需安装 Tesseract OCR 程序并加入 PATH）后重试。"}
+
     if frame_timestamps:
         timestamps = frame_timestamps
     else:
@@ -195,7 +237,7 @@ def handle_ocr(params: Dict[str, Any]) -> Dict[str, Any]:
         duration = total_frames / fps if fps > 0 else 0
         timestamps = np.linspace(0, duration, min(max_frames, max(1, int(duration)))).tolist()
 
-    all_results: List[Dict[str, Any]] = []
+    all_results: list[dict[str, Any]] = []
 
     for i, ts in enumerate(timestamps):
         if _cancelled:
@@ -221,7 +263,7 @@ def handle_ocr(params: Dict[str, Any]) -> Dict[str, Any]:
     return {"results": all_results}
 
 
-def handle_detect(params: Dict[str, Any]) -> Dict[str, Any]:
+def handle_detect(params: dict[str, Any]) -> dict[str, Any]:
     global _cancelled
     _cancelled = False
 
@@ -248,7 +290,7 @@ def handle_detect(params: Dict[str, Any]) -> Dict[str, Any]:
         duration = total_frames / fps if fps > 0 else 0
         timestamps = np.linspace(0, duration, min(max_frames, max(1, int(duration)))).tolist()
 
-    all_results: List[Dict[str, Any]] = []
+    all_results: list[dict[str, Any]] = []
 
     for i, ts in enumerate(timestamps):
         if _cancelled:
@@ -275,9 +317,9 @@ def handle_detect(params: Dict[str, Any]) -> Dict[str, Any]:
     return {"results": all_results}
 
 
-def handle_preview(params: Dict[str, Any]) -> Dict[str, Any]:
+def handle_preview(params: dict[str, Any]) -> dict[str, Any]:
     """生成带叠加层的预览帧"""
-    task_id = params.get("taskId", str(uuid.uuid4()))
+    params.get("taskId", str(uuid.uuid4()))
     video_path = params.get("videoPath")
     timestamp = float(params.get("timestamp", 0))
     template_matches = params.get("templateMatches", [])
@@ -328,11 +370,7 @@ def handle_preview(params: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def handle_roi_save(params: Dict[str, Any]) -> Dict[str, Any]:
-    global _roi_manager
-    if _roi_manager is None:
-        _roi_manager = RoiManager(os.path.join(os.path.dirname(__file__), "rois"))
-
+def handle_roi_save(params: dict[str, Any]) -> dict[str, Any]:
     name = params.get("name")
     rect_data = params.get("rect")
     metadata = params.get("metadata")
@@ -341,35 +379,70 @@ def handle_roi_save(params: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": "name 和 rect 不能为空"}
 
     roi = Rect(**rect_data)
-    path = _roi_manager.save_roi(name, roi, metadata)
+    path = _get_roi_manager().save_roi(name, roi, metadata)
     return {"path": path}
 
 
-def handle_roi_load(params: Dict[str, Any]) -> Dict[str, Any]:
-    global _roi_manager
-    if _roi_manager is None:
-        _roi_manager = RoiManager(os.path.join(os.path.dirname(__file__), "rois"))
-
+def handle_roi_load(params: dict[str, Any]) -> dict[str, Any]:
     name = params.get("name")
     if not name:
         return {"error": "name 不能为空"}
 
-    roi = _roi_manager.load_roi(name)
+    roi = _get_roi_manager().load_roi(name)
     if roi is None:
         return {"error": f"ROI 不存在: {name}"}
 
     return {"rect": {"x": roi.x, "y": roi.y, "width": roi.width, "height": roi.height}}
 
 
-def handle_roi_list(params: Dict[str, Any]) -> Dict[str, Any]:
-    global _roi_manager
-    if _roi_manager is None:
-        _roi_manager = RoiManager(os.path.join(os.path.dirname(__file__), "rois"))
-
-    return {"rois": _roi_manager.list_rois()}
+def handle_roi_list(params: dict[str, Any]) -> dict[str, Any]:
+    return {"rois": _get_roi_manager().list_rois()}
 
 
-def handle_configure(params: Dict[str, Any]) -> Dict[str, Any]:
+def handle_template_save(params: dict[str, Any]) -> dict[str, Any]:
+    """从视频帧裁剪 ROI 区域保存为模板图片，并立即加载进 matcher。"""
+    name = params.get("name")
+    video_path = params.get("videoPath")
+    timestamp = params.get("timestamp")
+    roi_data = params.get("roi")
+
+    if not name:
+        return {"error": "name 不能为空"}
+    if not video_path:
+        return {"error": "videoPath 不能为空"}
+    if timestamp is None:
+        return {"error": "timestamp 不能为空"}
+    if not roi_data:
+        return {"error": "roi 不能为空"}
+
+    manager = _get_template_manager()
+    path = manager.save_from_frame(name, video_path, float(timestamp), Rect(**roi_data))
+
+    # 立即使新模板生效；同名模板覆写后需重载。
+    if _template_matcher.load_template(name, path):
+        _loaded_templates.add(name)
+
+    log(params.get("taskId", ""), f"模板已保存: {name} → {path}")
+    return {"path": path, "name": name}
+
+
+def handle_template_list(params: dict[str, Any]) -> dict[str, Any]:
+    return {"templates": _get_template_manager().list_templates()}
+
+
+def handle_template_delete(params: dict[str, Any]) -> dict[str, Any]:
+    name = params.get("name")
+    if not name:
+        return {"error": "name 不能为空"}
+    removed = _get_template_manager().delete_template(name)
+    # 同步从 matcher 中卸载，避免删除后仍可匹配
+    _template_matcher.templates.pop(name, None)
+    _template_matcher.template_masks.pop(name, None)
+    _loaded_templates.discard(name)
+    return {"deleted": removed}
+
+
+def handle_configure(params: dict[str, Any]) -> dict[str, Any]:
     """配置识别器"""
     global _ocr_engine, _object_detector
 
@@ -386,8 +459,8 @@ def handle_configure(params: Dict[str, Any]) -> Dict[str, Any]:
         for name, cfg in template_config.items():
             img_path = cfg.get("imagePath")
             mask_path = cfg.get("maskPath")
-            if img_path:
-                _template_matcher.load_template(name, img_path, mask_path)
+            if img_path and _template_matcher.load_template(name, img_path, mask_path):
+                _loaded_templates.add(name)
 
     return {"ok": True}
 
@@ -446,6 +519,21 @@ def main() -> None:
         elif method == "recognize.roi.list":
             try:
                 respond(request_id, handle_roi_list(params))
+            except Exception as exc:
+                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+        elif method == "recognize.template.save":
+            try:
+                respond(request_id, handle_template_save(params))
+            except Exception as exc:
+                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+        elif method == "recognize.template.list":
+            try:
+                respond(request_id, handle_template_list(params))
+            except Exception as exc:
+                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+        elif method == "recognize.template.delete":
+            try:
+                respond(request_id, handle_template_delete(params))
             except Exception as exc:
                 respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
         elif method == "recognize.configure":

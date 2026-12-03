@@ -77,6 +77,9 @@ pub fn run() {
             crate::commands::recognition::recognition_roi_load,
             crate::commands::recognition::recognition_roi_list,
             crate::commands::recognition::recognition_configure,
+            crate::commands::recognition::recognition_template_save,
+            crate::commands::recognition::recognition_template_list,
+            crate::commands::recognition::recognition_template_delete,
             // GitHub 插件发现命令
             crate::commands::github_plugins::get_github_session,
             crate::commands::github_plugins::configure_github_token,

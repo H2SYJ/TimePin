@@ -243,6 +243,39 @@ impl RecognitionProcess {
         serde_json::from_value(result).map_err(|e| RecognitionError::InvalidResponse(e.to_string()))
     }
 
+    pub fn template_save(
+        &mut self,
+        params: TemplateSaveParams,
+    ) -> Result<TemplateSaveResponse, RecognitionError> {
+        let result = self.call_with_timeout(
+            "recognize.template.save",
+            serde_json::to_value(params)?,
+            DEFAULT_CALL_TIMEOUT,
+        )?;
+        serde_json::from_value(result).map_err(|e| RecognitionError::InvalidResponse(e.to_string()))
+    }
+
+    pub fn template_list(&mut self) -> Result<TemplateListResponse, RecognitionError> {
+        let result = self.call_with_timeout(
+            "recognize.template.list",
+            json!({}),
+            DEFAULT_CALL_TIMEOUT,
+        )?;
+        serde_json::from_value(result).map_err(|e| RecognitionError::InvalidResponse(e.to_string()))
+    }
+
+    pub fn template_delete(
+        &mut self,
+        params: TemplateDeleteParams,
+    ) -> Result<(), RecognitionError> {
+        let _ = self.call_with_timeout(
+            "recognize.template.delete",
+            serde_json::to_value(params)?,
+            DEFAULT_CALL_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
     pub fn configure(&mut self, params: ConfigureParams) -> Result<(), RecognitionError> {
         let _ = self.call_with_timeout(
             "recognize.configure",
@@ -531,6 +564,35 @@ pub struct RoiLoadResponse {
 #[serde(rename_all = "camelCase")]
 pub struct RoiListResponse {
     pub rois: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateSaveParams {
+    pub name: String,
+    #[serde(rename = "videoPath")]
+    pub video_path: String,
+    pub timestamp: f64,
+    pub roi: NormalizedRect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateSaveResponse {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateListResponse {
+    pub templates: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateDeleteParams {
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
