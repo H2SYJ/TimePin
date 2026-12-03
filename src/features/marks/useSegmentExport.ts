@@ -79,15 +79,6 @@ export function useSegmentExport(video: VideoInfo, marks: Mark[], duration: numb
       setState({ phase: 'idle', message: null, error: '片段导出需要在 TimePin 桌面应用中运行', outputPaths: [] });
       return;
     }
-    if (exportMode === 'frameAccurate') {
-      setState({
-        phase: 'idle',
-        message: null,
-        error: '默认导出模式为「帧精确」，但后端尚未支持该模式。请在设置中改回「流复制」后重试；不会自动降级或重编码。',
-        outputPaths: [],
-      });
-      return;
-    }
     if (snapshot.marks.length === 0) {
       setState({ phase: 'idle', message: null, error: '请先勾选至少一个可导出的区间', outputPaths: [] });
       return;

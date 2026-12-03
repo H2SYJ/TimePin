@@ -26,7 +26,7 @@ interface ExportPanelProps {
  */
 const EXPORT_MODE_LABEL: Record<ExportMode, string> = {
   streamCopy: '流复制（-c copy）',
-  frameAccurate: '帧精确（尚未支持）',
+  frameAccurate: '帧精确（重新编码）',
 };
 
 export function ExportPanel({ marks, duration, selectedIds, onToggle, onToggleAll, state, onExport, canInteract }: ExportPanelProps) {
@@ -36,6 +36,7 @@ export function ExportPanel({ marks, duration, selectedIds, onToggle, onToggleAl
   const noneSelected = selectedIds.size === 0;
   const busy = state.phase !== 'idle';
   const exportMode = useAppStore((state) => state.settings.defaultExportMode);
+  const exportModeNote = exportMode === 'streamCopy' ? '不重编码、不修改原视频' : '重新编码、耗时较长，不修改原视频';
 
   const statusLabel = state.phase === 'picking' ? '等待选择导出目录…' : state.phase === 'exporting' ? '正在导出片段…' : null;
 
@@ -45,7 +46,7 @@ export function ExportPanel({ marks, duration, selectedIds, onToggle, onToggleAl
         <div className="min-w-0">
           <h3 className="text-sm font-semibold">片段导出</h3>
           <p className="mt-0.5 text-xs text-default-500">
-            已选 {selectedIds.size}/{exportable.length} 个区间 · {EXPORT_MODE_LABEL[exportMode]}，不重编码、不修改原视频
+            已选 {selectedIds.size}/{exportable.length} 个区间 · {EXPORT_MODE_LABEL[exportMode]} · {exportModeNote}
           </p>
         </div>
         <Button

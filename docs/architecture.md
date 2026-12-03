@@ -100,7 +100,7 @@ MarksPage 勾选有效区间 → Tauri 选择输出目录 → invoke("export_seg
 → 返回 Vec<PathBuf> → 工作台展示实际输出文件路径
 ```
 
-导出模式复用 `settings.defaultExportMode`；帧精确模式目前明确拒绝，不进行全量重编码。
+导出模式复用 `settings.defaultExportMode`。流复制走 `-ss/-t/-c copy` 单趟；帧精确模式整段重编码：`probe_source`（ffprobe 读取编码/音轨）→ `reencode_encoder` 保持源编码家族映射（h264→libx264、hevc→libx265、vp9→libvpx-vp9、av1→libaom-av1）→ 单趟 ffmpeg（输入侧 `-ss` 精确 seek、音视频同趟编码、x264/x265 闭 GOP、时间尺度 12800）。「首尾 GOP 重编码 + 中间流复制 concat 拼接」方案曾实现后放弃：concat demuxer 层时间轴不可保真（r_frame_rate 被拉偏、拼接点半帧 pts 压缩、hevc CFR 解码帧膨胀，行为随源内容变化），正确性优先整段重编码。
 前端显示导出中禁用态（`ExportProgressEvent` 尚未 emit），失败保留选择便于重试。
 选择/输出目录不新增持久化配置，详细行为与覆盖、部分失败限制见 [手动标注文档](manual-marks.md#从标注工作台导出片段)。
 
@@ -148,7 +148,6 @@ discovered → validated → started → ready → running → stopped | crashed
 ### 未实现
 
 - ❌ 时间轴 UI（marks 只在详情面板显示文本列表）
-- ❌ 帧精确导出（`ExportMode::FrameAccurate` 返回错误）
 - ❌ 拖拽导入（前端未接 Tauri drag event）
 - ❌ externalBin / PyInstaller 打包（Python 依赖用户 PATH）
 - ❌ 快捷键自定义（Settings 无 `shortcuts` 字段）
@@ -161,5 +160,5 @@ discovered → validated → started → ready → running → stopped | crashed
 1. **不修改原 MP4**：所有伴随文件独立存储，仅「内嵌章节」选项（未实现）才允许写回
 2. **video.txt 格式铁律**：UTF-8 无 BOM，`HH:MM:SS,ddd 标题`，首个 `00:00:00,000` 开始
 3. **video.csv 列名**：固定 `Name,In,Out,Duration`，供 Premiere Pro 导入
-4. **导出默认 `-c copy`**：禁止全量重编码；帧精确只允许首尾 GOP 极小重编码
+4. **导出默认 `-c copy`**：快速模式不重编码、切点受关键帧限制；帧精确模式整段重编码（正确性优先；首尾 GOP 拼接方案已放弃——concat 时间轴不可保真）
 5. **插件隔离**：独立 Sidecar 进程 + JSON-RPC/stdio，崩溃不影响主程序；文件写限在授权输出目录

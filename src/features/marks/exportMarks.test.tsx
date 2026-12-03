@@ -122,7 +122,7 @@ describe('segment export panel', () => {
     expect(zeroCheckbox).toBeDisabled();
     expect(screen.getByText('· 不可导出（时间点）')).toBeInTheDocument();
     expect(screen.getAllByText('· 不可导出（无效或超出时长）')).toHaveLength(2);
-    expect(screen.getByText((_, el) => el?.textContent === '已选 0/1 个区间 · 流复制（-c copy），不重编码、不修改原视频')).toBeInTheDocument();
+    expect(screen.getByText((_, el) => el?.textContent === '已选 0/1 个区间 · 流复制（-c copy） · 不重编码、不修改原视频')).toBeInTheDocument();
 
     // No selection → export disabled.
     expect(exportButton()).toBeDisabled();
@@ -132,7 +132,7 @@ describe('segment export panel', () => {
     fireEvent.click(checkbox);
     expect(player.currentTime).toBe(7);
     expect(exportButton()).not.toBeDisabled();
-    expect(screen.getByText((_, el) => el?.textContent === '已选 1/1 个区间 · 流复制（-c copy），不重编码、不修改原视频')).toBeInTheDocument();
+    expect(screen.getByText((_, el) => el?.textContent === '已选 1/1 个区间 · 流复制（-c copy） · 不重编码、不修改原视频')).toBeInTheDocument();
     // Selection is React state only — nothing persisted.
     expect(api.saveMarks).not.toHaveBeenCalled();
 
@@ -154,7 +154,7 @@ describe('segment export panel', () => {
     expect(checkbox).toBeChecked();
   });
 
-  it('honors a live defaultExportMode change and blocks frameAccurate without fallback', async () => {
+  it('honors a live defaultExportMode change and passes frameAccurate through to the backend', async () => {
     useAppStore.setState({ settings: { ...defaults, defaultExportMode: 'frameAccurate' } });
     seedMarks([interval('good', 10, 20)]);
     render(<MarksPage />);
@@ -162,16 +162,14 @@ describe('segment export panel', () => {
     readyPlayer();
     fireEvent.click(screen.getByRole('checkbox', { name: '导出 区间good' }));
     fireEvent.click(exportButton());
-    expect(await screen.findByRole('alert')).toHaveTextContent(/帧精确.*尚未支持|尚未支持.*帧精确/);
-    expect(api.pickDirectory).not.toHaveBeenCalled();
-    expect(api.exportSegments).not.toHaveBeenCalled();
-    // Selection retained for retry after switching mode.
-    expect(screen.getByRole('checkbox', { name: '导出 区间good' })).toBeChecked();
+    // 帧精确模式后端已支持：请求应携带 frameAccurate 直达后端。
+    await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(api.exportSegments).mock.calls[0]![3]).toBe('frameAccurate');
 
     act(() => { useAppStore.setState({ settings: { ...defaults, defaultExportMode: 'streamCopy' } }); });
     fireEvent.click(exportButton());
-    await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(api.exportSegments).mock.calls[0]![3]).toBe('streamCopy');
+    await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.exportSegments).mock.calls[1]![3]).toBe('streamCopy');
   });
 
   it('drops deleted marks and resets stale state across video switches', async () => {
@@ -181,10 +179,10 @@ describe('segment export panel', () => {
     readyPlayer();
     fireEvent.click(screen.getByRole('checkbox', { name: '导出 第一' }));
     fireEvent.click(screen.getByRole('checkbox', { name: '导出 第二' }));
-    expect(screen.getByText((_, el) => el?.textContent === '已选 2/2 个区间 · 流复制（-c copy），不重编码、不修改原视频')).toBeInTheDocument();
+    expect(screen.getByText((_, el) => el?.textContent === '已选 2/2 个区间 · 流复制（-c copy） · 不重编码、不修改原视频')).toBeInTheDocument();
     // Deleting a selected mark removes it from the selection automatically.
     fireEvent.click(screen.getByRole('button', { name: '删除 第一' }));
-    await waitFor(() => expect(screen.getByText((_, el) => el?.textContent === '已选 1/1 个区间 · 流复制（-c copy），不重编码、不修改原视频')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText((_, el) => el?.textContent === '已选 1/1 个区间 · 流复制（-c copy） · 不重编码、不修改原视频')).toBeInTheDocument());
     expect(api.exportSegments).not.toHaveBeenCalled();
   });
 

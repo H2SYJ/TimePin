@@ -239,7 +239,7 @@ export function SettingsPage() {
           </Section>
 
           <Section title="导出与处理" description="导出默认采用流复制，不会修改原始 MP4。媒体工具路径已移至下方高级设置。">
-            <Field label="默认导出模式" hint="帧精确模式会重编码首尾 GOP，耗时更长">
+            <Field label="默认导出模式" hint="帧精确模式会重新编码整个片段，耗时更长">
               <Select
                 aria-label="默认导出模式"
                 selectedKeys={[draft.defaultExportMode]}
@@ -249,7 +249,7 @@ export function SettingsPage() {
                 }}
               >
                 <SelectItem key="streamCopy">快速导出 · 流复制（默认）</SelectItem>
-                <SelectItem key="frameAccurate">帧精确 · 首尾 GOP 重编码</SelectItem>
+                <SelectItem key="frameAccurate">帧精确 · 全段重编码（准确但耗时）</SelectItem>
               </Select>
             </Field>
             <Field label="硬件加速" hint="用于后续插件推理与缩略图处理">
