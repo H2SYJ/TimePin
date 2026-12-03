@@ -2,6 +2,7 @@ import {
   type LucideIcon,
   FolderOpen,
   MapPin,
+  ScanEye,
   Puzzle,
   Settings as SettingsIcon,
 } from 'lucide-react';
@@ -9,11 +10,12 @@ import { cn } from '@/lib/utils';
 import { useAppStore } from '@/stores/app';
 import { ThemeToggle } from '@/components/ThemeToggle';
 
-type Page = 'library' | 'marks' | 'plugins' | 'settings';
+type Page = 'library' | 'marks' | 'recognition' | 'plugins' | 'settings';
 
 const navigation: Array<{ page: Page; label: string; icon: LucideIcon }> = [
   { page: 'library', label: '素材库', icon: FolderOpen },
   { page: 'marks', label: '时间轴', icon: MapPin },
+  { page: 'recognition', label: '识别', icon: ScanEye },
   { page: 'plugins', label: '插件管理', icon: Puzzle },
 ];
 

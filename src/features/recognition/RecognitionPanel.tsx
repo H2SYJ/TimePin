@@ -8,6 +8,9 @@ import {
   Settings,
   Zap,
   Download,
+  BookmarkPlus,
+  Trash2,
+  PenLine,
 } from 'lucide-react';
 import {
   Button,
@@ -20,14 +23,14 @@ import {
   SelectItem,
   Tabs,
   Tab,
-  Badge,
 } from '@/components/ui';
-import { RoiSelector } from '@/features/recognition/RoiSelector';
 import { RecognitionPreview } from '@/features/recognition/RecognitionPreview';
 import { api } from '@/lib/ipc';
 import { cn } from '@/lib/utils';
 import { useUpdateStore } from '@/stores/updater';
-import type { NormalizedRect } from '@/types';
+import { useMarksStore } from '@/stores/marks';
+import { manualMark } from '@/features/marks/format';
+import type { NormalizedRect, TemplateMatchResult, OcrResult } from '@/types';
 
 interface TemplateMatchConfig {
   templateName: string;
@@ -79,12 +82,21 @@ type TabKey = 'template' | 'ocr' | 'detect' | 'preview';
 type TaskKind = 'template' | 'ocr' | 'detect';
 
 export function RecognitionPanel({
+  videoId,
   videoPath,
   videoDuration,
+  roi,
+  roiFrameTimestamp,
   onResultsChange,
 }: {
+  /** 素材库视频 id，写入标注时需要 */
+  videoId: string;
   videoPath: string;
   videoDuration: number;
+  /** 受控 ROI（由外层抓帧编辑区维护），未框选时传 null */
+  roi: NormalizedRect | null;
+  /** ROI 所属抓帧的时间戳（秒），保存模板时定位用；无抓帧时为 null */
+  roiFrameTimestamp: number | null;
   onResultsChange?: (results: RecognitionResult) => void;
 }) {
   const [activeTab, setActiveTab] = useState<TabKey>('template');
@@ -98,7 +110,6 @@ export function RecognitionPanel({
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [overlays, setOverlays] = useState<Overlay[]>([]);
-  const [roi, setRoi] = useState<NormalizedRect | null>(null);
 
   const [templateConfig, setTemplateConfig] = useState<TemplateMatchConfig>({
     templateName: '',
@@ -115,24 +126,77 @@ export function RecognitionPanel({
   });
 
   const [availableTemplates, setAvailableTemplates] = useState<string[]>([]);
-
-  useEffect(() => {
-    loadTemplates();
-  }, []);
-
-  const loadTemplates = async () => {
-    try {
-      const res = await api.recognitionRoiList();
-      setAvailableTemplates(res.rois ?? []);
-    } catch (e) {
-      console.warn('加载模板列表失败:', e);
-    }
-  };
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  const [newTemplateName, setNewTemplateName] = useState('');
+  const [writingMarks, setWritingMarks] = useState(false);
+  const [lastResult, setLastResult] = useState<{
+    type: TaskKind;
+    matches?: TemplateMatchResult[];
+    results?: OcrResult[];
+  } | null>(null);
 
   const addLog = useCallback((message: string, level: 'info' | 'warn' | 'error' = 'info') => {
     const prefix = level === 'error' ? '[ERROR]' : level === 'warn' ? '[WARN]' : '[INFO]';
     setLogs((prev) => [...prev.slice(-99), `${prefix} ${message}`]);
   }, []);
+
+  const loadTemplates = useCallback(async () => {
+    try {
+      const res = await api.recognitionTemplateList();
+      setAvailableTemplates(res.templates ?? []);
+    } catch (e) {
+      console.warn('加载模板列表失败:', e);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTemplates();
+  }, [loadTemplates]);
+
+  const saveRoiAsTemplate = useCallback(async () => {
+    const name = newTemplateName.trim();
+    if (!name) {
+      addLog('请先输入模板名', 'warn');
+      return;
+    }
+    if (!roi || roiFrameTimestamp === null) {
+      addLog('请先在左侧抓取一帧并框选 ROI，再保存为模板', 'warn');
+      return;
+    }
+    setSavingTemplate(true);
+    try {
+      await api.recognitionTemplateSave({
+        name,
+        videoPath,
+        timestamp: roiFrameTimestamp,
+        roi,
+      });
+      addLog(`模板已保存: ${name}`);
+      setNewTemplateName('');
+      await loadTemplates();
+      setTemplateConfig((prev) => ({ ...prev, templateName: name }));
+    } catch (e) {
+      addLog(`保存模板失败: ${e instanceof Error ? e.message : String(e)}`, 'error');
+    } finally {
+      setSavingTemplate(false);
+    }
+  }, [newTemplateName, roi, roiFrameTimestamp, videoPath, addLog, loadTemplates]);
+
+  const deleteTemplate = useCallback(
+    async (name: string) => {
+      try {
+        await api.recognitionTemplateDelete({ name });
+        addLog(`模板已删除: ${name}`);
+        setTemplateConfig((prev) =>
+          prev.templateName === name ? { ...prev, templateName: '' } : prev,
+        );
+        await loadTemplates();
+      } catch (e) {
+        addLog(`删除模板失败: ${e instanceof Error ? e.message : String(e)}`, 'error');
+      }
+    },
+    [addLog, loadTemplates],
+  );
 
   const generatePreview = useCallback(
     async (timestamp: number) => {
@@ -191,7 +255,7 @@ export function RecognitionPanel({
         templateName: templateConfig.templateName,
         threshold: templateConfig.threshold,
         scales: templateConfig.scales,
-        roi: templateConfig.roi,
+        roi: roi ?? undefined,
         frameTimestamps: templateConfig.frameTimestamps,
         maxFrames: templateConfig.maxFrames,
       });
@@ -214,6 +278,7 @@ export function RecognitionPanel({
         matches: result.matches,
         logs: [`找到 ${result.matches.length} 个匹配`],
       });
+      setLastResult({ type: 'template', matches: result.matches });
     } catch (e) {
       addLog(`模板匹配失败: ${e instanceof Error ? e.message : String(e)}`, 'error');
     } finally {
@@ -236,7 +301,7 @@ export function RecognitionPanel({
       const result = await api.recognitionOcr({
         taskId: `task-${Date.now()}`,
         videoPath,
-        roi: ocrConfig.roi,
+        roi: roi ?? undefined,
         frameTimestamps: ocrConfig.frameTimestamps,
         maxFrames: ocrConfig.maxFrames,
         lang: ocrConfig.lang,
@@ -260,6 +325,7 @@ export function RecognitionPanel({
         results: result.results,
         logs: [`识别 ${result.results.length} 个文本区域`],
       });
+      setLastResult({ type: 'ocr', results: result.results });
     } catch (e) {
       addLog(`OCR 失败: ${e instanceof Error ? e.message : String(e)}`, 'error');
     } finally {
@@ -282,7 +348,7 @@ export function RecognitionPanel({
       const result = await api.recognitionDetect({
         taskId: `task-${Date.now()}`,
         videoPath,
-        roi: detectConfig.roi,
+        roi: roi ?? undefined,
         frameTimestamps: detectConfig.frameTimestamps,
         maxFrames: detectConfig.maxFrames,
       });
@@ -348,7 +414,65 @@ export function RecognitionPanel({
     setCurrentFrameIndex(0);
     setLogs([]);
     setProgress(0);
+    setLastResult(null);
   }, []);
+
+  /** 将最近一次识别结果写入当前视频的时间轴标注（每条结果一个时间点标注）。 */
+  const writeResultsToMarks = useCallback(async () => {
+    if (!lastResult) return;
+    setWritingMarks(true);
+    try {
+      // 等待标注文档加载完成，避免未 ready 时 add 被静默丢弃。
+      await useMarksStore.getState().load(videoId);
+      const entry = useMarksStore.getState().entries[videoId];
+      if (!entry || entry.loadStatus !== 'ready') {
+        addLog('标注尚未加载完成，无法写入，请稍后重试', 'error');
+        return;
+      }
+
+      let count = 0;
+      const store = useMarksStore.getState();
+      if (lastResult.type === 'template' && lastResult.matches) {
+        for (const m of lastResult.matches) {
+          const mark = manualMark(m.timestamp, null);
+          mark.label = `识别: ${m.templateName}`;
+          mark.confidence = m.confidence;
+          mark.sourcePlugin = 'timepin-recognition';
+          mark.metadata = { engine: 'template-match', template: m.templateName };
+          store.add(videoId, mark);
+          count += 1;
+        }
+      } else if (lastResult.type === 'ocr' && lastResult.results) {
+        for (const r of lastResult.results) {
+          const mark = manualMark(r.timestamp, null);
+          const text = r.text.length > 20 ? `${r.text.slice(0, 20)}…` : r.text;
+          mark.label = `OCR: ${text}`;
+          mark.confidence = r.confidence;
+          mark.sourcePlugin = 'timepin-recognition';
+          mark.metadata = { engine: 'ocr', text: r.text };
+          store.add(videoId, mark);
+          count += 1;
+        }
+      }
+      addLog(`已写入 ${count} 条标注到当前视频时间轴`);
+    } catch (e) {
+      addLog(`写入标注失败: ${e instanceof Error ? e.message : String(e)}`, 'error');
+    } finally {
+      setWritingMarks(false);
+    }
+  }, [lastResult, videoId, addLog]);
+
+  /** 将 OCR/检测界面配置下发到识别服务（验收要求配置通路可调）。 */
+  const applyOcrConfigure = useCallback(async () => {
+    try {
+      await api.recognitionConfigure({
+        ocr: { lang: ocrConfig.lang ?? 'ch' },
+      });
+      addLog(`OCR 配置已应用（语言: ${ocrConfig.lang ?? 'ch'}）`);
+    } catch (e) {
+      addLog(`应用 OCR 配置失败: ${e instanceof Error ? e.message : String(e)}`, 'error');
+    }
+  }, [ocrConfig.lang, addLog]);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -386,28 +510,71 @@ export function RecognitionPanel({
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
                   <Label>选择模板</Label>
-                  <Select
-                    selectedKeys={templateConfig.templateName ? [templateConfig.templateName] : []}
-                    onSelectionChange={(keys) => {
-                      const val = Array.from(keys)[0];
-                      setTemplateConfig((prev) => ({
-                        ...prev,
-                        templateName: typeof val === 'string' ? val : String(val ?? ''),
-                      }));
-                    }}
-                  >
-                    {availableTemplates.length === 0 ? (
-                      <SelectItem key="__empty" textValue="暂无可用模板">
-                        暂无可用模板，请先在 ROI 管理中保存
-                      </SelectItem>
-                    ) : (
-                      availableTemplates.map((t) => (
+                  <div className="flex gap-2">
+                    <Select
+                      aria-label="选择模板"
+                      className="flex-1"
+                      selectedKeys={templateConfig.templateName ? [templateConfig.templateName] : []}
+                      onSelectionChange={(keys) => {
+                        const val = Array.from(keys)[0];
+                        setTemplateConfig((prev) => ({
+                          ...prev,
+                          templateName: typeof val === 'string' ? val : String(val ?? ''),
+                        }));
+                      }}
+                    >
+                      {availableTemplates.map((t) => (
                         <SelectItem key={t} textValue={t}>
                           {t}
                         </SelectItem>
-                      ))
-                    )}
-                  </Select>
+                      ))}
+                    </Select>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label="删除模板"
+                      title="删除当前选中模板"
+                      onPress={() => void deleteTemplate(templateConfig.templateName)}
+                      isDisabled={!templateConfig.templateName || running}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </div>
+                  {availableTemplates.length === 0 ? (
+                    <p className="text-xs text-default-400">
+                      暂无模板：在左侧抓帧并框选 ROI，输入模板名后点「保存为模板」
+                    </p>
+                  ) : null}
+                </div>
+                <div className="space-y-1">
+                  <Label>保存当前 ROI 为模板</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      aria-label="模板名"
+                      placeholder="模板名"
+                      value={newTemplateName}
+                      onValueChange={setNewTemplateName}
+                    />
+                    <Button
+                      variant="secondary"
+                      onPress={() => void saveRoiAsTemplate()}
+                      isDisabled={savingTemplate || !roi || roiFrameTimestamp === null}
+                      title={
+                        !roi || roiFrameTimestamp === null
+                          ? '需要先在左侧抓取一帧并框选 ROI'
+                          : '将当前 ROI 保存为模板'
+                      }
+                    >
+                      {savingTemplate ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <>
+                          <BookmarkPlus className="mr-1 h-4 w-4" />
+                          保存为模板
+                        </>
+                      )}
+                    </Button>
+                  </div>
                 </div>
                 <div className="space-y-1">
                   <Label>匹配阈值</Label>
@@ -473,6 +640,18 @@ export function RecognitionPanel({
                 <Button variant="secondary" onPress={clearResults} isDisabled={running}>
                   <RotateCcw className="mr-1 h-4 w-4" />
                   清除结果
+                </Button>
+                <Button
+                  variant="secondary"
+                  onPress={() => void writeResultsToMarks()}
+                  isDisabled={running || writingMarks || !lastResult?.matches?.length}
+                >
+                  {writingMarks ? (
+                    <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+                  ) : (
+                    <PenLine className="mr-1 h-4 w-4" />
+                  )}
+                  写入标注
                 </Button>
               </div>
             </CardBody>
@@ -553,6 +732,26 @@ export function RecognitionPanel({
                   <RotateCcw className="mr-1 h-4 w-4" />
                   清除结果
                 </Button>
+                <Button
+                  variant="secondary"
+                  onPress={() => void writeResultsToMarks()}
+                  isDisabled={running || writingMarks || !lastResult?.results?.length}
+                >
+                  {writingMarks ? (
+                    <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+                  ) : (
+                    <PenLine className="mr-1 h-4 w-4" />
+                  )}
+                  写入标注
+                </Button>
+              </div>
+              <div className="flex items-center justify-between gap-2 border-t border-divider pt-3">
+                <p className="text-xs text-default-400">
+                  需要识别服务已安装 paddleocr 或 pytesseract；缺包时会返回可读提示
+                </p>
+                <Button variant="secondary" size="sm" onPress={() => void applyOcrConfigure()}>
+                  应用 OCR 配置
+                </Button>
               </div>
             </CardBody>
           </Card>
@@ -620,31 +819,6 @@ export function RecognitionPanel({
             </span>
           }
         >
-          {previewFrame && (
-            <Card>
-              <CardHeader className="p-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-medium">ROI 区域选择</h3>
-                  <Badge className="text-xs">
-                    {previewFrame.width}×{previewFrame.height}
-                  </Badge>
-                </div>
-              </CardHeader>
-              <CardBody className="p-3">
-                <RoiSelector
-                  imageSrc={`data:image/jpeg;base64,${previewFrame.imageBase64}`}
-                  naturalWidth={previewFrame.width}
-                  naturalHeight={previewFrame.height}
-                  roi={roi ?? undefined}
-                  onRoiChange={(r) => setRoi(r)}
-                  editable={true}
-                  overlays={overlays}
-                  maxWidth={800}
-                />
-              </CardBody>
-            </Card>
-          )}
-
           {previewFrame && (
             <Card>
               <CardHeader className="p-3">

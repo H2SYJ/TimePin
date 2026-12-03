@@ -450,6 +450,17 @@ export interface RecognitionConfigureParams {
   templates?: Record<string, unknown>;
 }
 
+export interface RecognitionTemplateSaveParams {
+  name: string;
+  videoPath: string;
+  timestamp: number;
+  roi: NormalizedRect;
+}
+
+export interface RecognitionTemplateDeleteParams {
+  name: string;
+}
+
 /** 应用数据目录内按视频持久化的标注文档（时间单位：秒）。 */
 export interface MarksDocument {
   schemaVersion: '1.0.0';

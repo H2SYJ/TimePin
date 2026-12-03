@@ -36,6 +36,8 @@ import type {
   RecognitionRoiSaveParams,
   RecognitionRoiLoadParams,
   RecognitionConfigureParams,
+  RecognitionTemplateSaveParams,
+  RecognitionTemplateDeleteParams,
   // GitHub 插件发现类型
   DiscoverPluginsResult,
   InstallPluginParams,
@@ -376,6 +378,21 @@ export const api = {
   async recognitionConfigure(params: RecognitionConfigureParams): Promise<{ ok: boolean }> {
     if (!isTauri()) throw new Error('识别服务需要在 TimePin 桌面应用中运行');
     return tauriInvoke('recognition_configure', { params });
+  },
+
+  async recognitionTemplateSave(params: RecognitionTemplateSaveParams): Promise<{ path: string; name: string }> {
+    if (!isTauri()) throw new Error('识别服务需要在 TimePin 桌面应用中运行');
+    return tauriInvoke('recognition_template_save', { params });
+  },
+
+  async recognitionTemplateList(): Promise<{ templates: string[] }> {
+    if (!isTauri()) throw new Error('识别服务需要在 TimePin 桌面应用中运行');
+    return tauriInvoke('recognition_template_list', {});
+  },
+
+  async recognitionTemplateDelete(params: RecognitionTemplateDeleteParams): Promise<void> {
+    if (!isTauri()) throw new Error('识别服务需要在 TimePin 桌面应用中运行');
+    return tauriInvoke('recognition_template_delete', { params });
   },
 
   // 监听识别进度事件
