@@ -38,7 +38,11 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def make_test_video(path: str) -> None:
-    """生成带明显矩形特征的测试视频（白色方块在深色背景上移动）。"""
+    """生成带可识别特征的测试视频。
+
+    方块内部带棋盘纹理（非纯色，避免零方差模板被拒），
+    白色边框便于阈值检出；坐标规则：t 秒时左上角在 (20+t*50, 100)，边长 40。
+    """
     import cv2
     import numpy as np
 
@@ -50,6 +54,10 @@ def make_test_video(path: str) -> None:
         frame = np.full((240, 320, 3), 30, dtype=np.uint8)
         x = 20 + i * 5
         cv2.rectangle(frame, (x, 100), (x + 40, 140), (255, 255, 255), -1)
+        # 内部棋盘纹理（10px 格）：保证模板非零方差
+        for yy in range(102, 140, 20):
+            for xx in range(x + 2, x + 40, 20):
+                cv2.rectangle(frame, (xx, yy), (xx + 9, yy + 9), (90, 90, 90), -1)
         writer.write(frame)
     writer.release()
 
@@ -136,6 +144,62 @@ def main() -> int:
         )
         matches = resp.get("result", {}).get("matches", [])
         check("template_match 找到匹配", len(matches) > 0, f"{len(matches)} matches " + json.dumps(resp)[:160])
+
+        # 3c. 坐标值断言（评审复验标准 1）：t=0 时方块在像素 (20,100) 40x40，
+        # 即归一化 x=20/320=0.0625, y=100/240≈0.4167, w/h=40/320=0.125, 40/240≈0.1667
+        t0 = [m for m in matches if abs(m.get("timestamp", -1)) < 0.05]
+        if t0:
+            r = t0[0]["rect"]
+            expected = {"x": 0.0625, "y": 100 / 240, "width": 0.125, "height": 40 / 240}
+            diff = max(abs(r["x"] - expected["x"]), abs(r["y"] - expected["y"]),
+                       abs(r["width"] - expected["width"]), abs(r["height"] - expected["height"]))
+            check("全帧匹配坐标正确（误差<0.01）", diff < 0.01,
+                  f"rect={json.dumps(r)} diff={diff:.4f}")
+        else:
+            check("全帧匹配坐标正确（误差<0.01）", False, "t=0 无匹配结果")
+
+        # 3d. ROI 裁剪 vs 全帧坐标一致性：方块在 t=0 时位于像素 (20,100)，
+        # 覆盖它的 ROI（左上 1/2 象限）内检出，且 rect 与全帧完全一致
+        roi_cover = {"x": 0.0, "y": 0.0, "width": 0.5, "height": 0.75}
+        resp = call(
+            "recognize.template_match",
+            {
+                "taskId": "smoke",
+                "videoPath": video_path,
+                "templateName": "smoke-white-block",
+                "frameTimestamps": [0.0],
+                "threshold": 0.6,
+                "roi": roi_cover,
+            },
+        )
+        roi_matches = resp.get("result", {}).get("matches", [])
+        if roi_matches and t0:
+            rr = roi_matches[0]["rect"]
+            rf = t0[0]["rect"]
+            diff = max(abs(rr["x"] - rf["x"]), abs(rr["y"] - rf["y"]),
+                       abs(rr["width"] - rf["width"]), abs(rr["height"] - rf["height"]))
+            check("ROI 裁剪与全帧坐标一致（误差<0.01）", diff < 0.01,
+                  f"roi_rect={json.dumps(rr)} full_rect={json.dumps(rf)} diff={diff:.4f}")
+        else:
+            check("ROI 裁剪与全帧坐标一致（误差<0.01）", False,
+                  f"roi_matches={len(roi_matches)} full={len(t0)}")
+
+        # 3e. ROI 外目标不出现：右下角 ROI 不覆盖 t=0 方块位置
+        roi_outside = {"x": 0.5, "y": 0.6, "width": 0.5, "height": 0.4}
+        resp = call(
+            "recognize.template_match",
+            {
+                "taskId": "smoke",
+                "videoPath": video_path,
+                "templateName": "smoke-white-block",
+                "frameTimestamps": [0.0],
+                "threshold": 0.6,
+                "roi": roi_outside,
+            },
+        )
+        outside_matches = resp.get("result", {}).get("matches", [])
+        check("ROI 外目标不出现", len(outside_matches) == 0,
+              f"{len(outside_matches)} unexpected matches")
 
         # 3b. 不存在的模板应返回 JSON-RPC error（不是静默空结果）
         resp = call(

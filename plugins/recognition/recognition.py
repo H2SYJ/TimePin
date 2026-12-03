@@ -133,6 +133,16 @@ class TemplateMatcher(Recognizer):
             if mask is not None:
                 self.template_masks[name] = mask
 
+        # TM_CCOEFF_NORMED 对零方差（纯色/缺乏特征）模板在所有位置返回 1.0，
+        # 会产生海量误报——加载阶段直接拒绝（以灰度方差判断）。
+        gray_src = self.templates[name]
+        if gray_src.ndim == 3:
+            gray_src = cv2.cvtColor(gray_src, cv2.COLOR_BGR2GRAY)
+        if float(np.std(gray_src)) < 1.0:
+            del self.templates[name]
+            self.template_masks.pop(name, None)
+            return False
+
         return True
 
     def match(
@@ -150,20 +160,21 @@ class TemplateMatcher(Recognizer):
         template = self.templates[template_name]
         mask = self.template_masks.get(template_name)
 
-        # ROI 裁剪
+        # 归一化契约：返回的 rect 一律以原始帧宽高为分母（前端按整帧叠加预览框），
+        # ROI 裁剪只缩小搜索范围，不改变坐标系。
+        frame_h, frame_w = frame.shape[:2]
         search_frame = frame
         roi_offset = (0, 0)
         if roi:
-            h, w = frame.shape[:2]
-            x, y, rw, rh = roi.to_pixels(w, h)
+            x, y, rw, rh = roi.to_pixels(frame_w, frame_h)
             x, y = max(0, x), max(0, y)
-            rw, rh = min(w - x, rw), min(h - y, rh)
+            rw, rh = min(frame_w - x, rw), min(frame_h - y, rh)
             if rw <= 0 or rh <= 0:
                 return []
             search_frame = frame[y:y+rh, x:x+rw]
             roi_offset = (x, y)
 
-        h, w = search_frame.shape[:2]
+        search_h, search_w = search_frame.shape[:2]
         th, tw = template.shape[:2]
 
         if scales is None:
@@ -175,7 +186,7 @@ class TemplateMatcher(Recognizer):
             if scale <= 0:
                 continue
             sw, sh = int(tw * scale), int(th * scale)
-            if sw >= w or sh >= h:
+            if sw >= search_w or sh >= search_h:
                 continue
 
             scaled_template = cv2.resize(template, (sw, sh), interpolation=cv2.INTER_AREA)
@@ -192,7 +203,7 @@ class TemplateMatcher(Recognizer):
             for pt_y, pt_x in zip(*locations, strict=True):
                 confidence = float(result[pt_y, pt_x])
                 rect = Rect.from_pixels(
-                    pt_x + roi_offset[0], pt_y + roi_offset[1], sw, sh, w, h
+                    pt_x + roi_offset[0], pt_y + roi_offset[1], sw, sh, frame_w, frame_h
                 )
                 results.append(TemplateMatchResult(
                     rect=rect,
@@ -290,13 +301,14 @@ class OcrEngine(Recognizer):
                 "或 pytesseract（另需安装 Tesseract OCR 程序并加入 PATH）后重试。"
             )
 
+        # 归一化契约：rect 一律以原始帧宽高为分母，裁剪只限定搜索范围。
+        frame_h, frame_w = frame.shape[:2]
         search_frame = frame
         roi_offset = (0, 0)
         if roi:
-            h, w = frame.shape[:2]
-            x, y, rw, rh = roi.to_pixels(w, h)
+            x, y, rw, rh = roi.to_pixels(frame_w, frame_h)
             x, y = max(0, x), max(0, y)
-            rw, rh = min(w - x, rw), min(h - y, rh)
+            rw, rh = min(frame_w - x, rw), min(frame_h - y, rh)
             if rw <= 0 or rh <= 0:
                 return []
             search_frame = frame[y:y+rh, x:x+rw]
@@ -320,7 +332,7 @@ class OcrEngine(Recognizer):
 
                     rect = Rect.from_pixels(
                         rx + roi_offset[0], ry + roi_offset[1], rw, rh,
-                        search_frame.shape[1], search_frame.shape[0]
+                        frame_w, frame_h
                     )
                     results.append(OcrResult(rect=rect, text=text, confidence=confidence))
 
@@ -336,10 +348,10 @@ class OcrEngine(Recognizer):
                 if not text:
                     continue
                 conf = float(data["conf"][i]) / 100.0
-                x, y, w, h = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
+                x, y, bw, bh = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
                 rect = Rect.from_pixels(
-                    x + roi_offset[0], y + roi_offset[1], w, h,
-                    search_frame.shape[1], search_frame.shape[0]
+                    x + roi_offset[0], y + roi_offset[1], bw, bh,
+                    frame_w, frame_h
                 )
                 results.append(OcrResult(rect=rect, text=text, confidence=conf))
 
@@ -389,13 +401,13 @@ class ObjectDetector(Recognizer):
         if self.session is None:
             return []
 
+        frame_h, frame_w = frame.shape[:2]
         search_frame = frame
         roi_offset = (0, 0)
         if roi:
-            h, w = frame.shape[:2]
-            x, y, rw, rh = roi.to_pixels(w, h)
+            x, y, rw, rh = roi.to_pixels(frame_w, frame_h)
             x, y = max(0, x), max(0, y)
-            rw, rh = min(w - x, rw), min(h - y, rh)
+            rw, rh = min(frame_w - x, rw), min(frame_h - y, rh)
             if rw <= 0 or rh <= 0:
                 return []
             search_frame = frame[y:y+rh, x:x+rw]
@@ -413,15 +425,19 @@ class ObjectDetector(Recognizer):
         predictions = outputs[0]  # 假设输出格式为 (1, N, 85) 或类似
 
         # 后处理（简化版，针对 YOLOv5/v8 格式）
-        results = self._postprocess(predictions, search_frame.shape[1], search_frame.shape[0], roi_offset)
+        # crop 尺寸用于输入分辨率缩放换算；归一化分母为原始帧宽高
+        crop_h, crop_w = search_frame.shape[:2]
+        results = self._postprocess(predictions, crop_w, crop_h, roi_offset, frame_w, frame_h)
         return results
 
     def _postprocess(
         self,
         predictions: np.ndarray,
+        crop_w: int,
+        crop_h: int,
+        roi_offset: tuple[int, int],
         orig_w: int,
         orig_h: int,
-        roi_offset: tuple[int, int],
     ) -> list[DetectionResult]:
         results = []
 
@@ -454,10 +470,11 @@ class ObjectDetector(Recognizer):
             if confidence < self.conf_threshold:
                 continue
 
-            # 转换为原图坐标
-            scale_x = orig_w / self.input_size[1]
-            scale_y = orig_h / self.input_size[0]
+            # 输入分辨率 -> 裁剪图像素坐标
+            scale_x = crop_w / self.input_size[1]
+            scale_y = crop_h / self.input_size[0]
 
+            # 加 ROI 偏移平移到全帧像素系，再以原始帧宽高归一化
             x1 = (cx - w / 2) * scale_x + roi_offset[0]
             y1 = (cy - h / 2) * scale_y + roi_offset[1]
             x2 = (cx + w / 2) * scale_x + roi_offset[0]
