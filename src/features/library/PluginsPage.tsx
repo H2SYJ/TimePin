@@ -5,6 +5,7 @@ import { GitHubPluginDiscovery } from './GitHubPluginDiscovery';
 import { useAppStore } from '@/stores/app';
 import { api } from '@/lib/ipc';
 import { Loader2, Play, Square, RotateCcw, Trash2, RefreshCw, AlertTriangle, CheckCircle, XCircle, Code, UploadCloud } from 'lucide-react';
+import { readParameters, runPreview, saveParameters } from './pluginPreview';
 import { usePluginImport } from './usePluginImport';
 import { cn } from '@/lib/utils';
 import { inferParamKind, type PluginParamSchema } from '@/types';
@@ -12,6 +13,7 @@ import { resolveLocalizedText } from '@/lib/localization';
 
 export function PluginsPage() {
   const settings = useAppStore((state) => state.settings);
+  const [detailName, setDetailName] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'local' | 'discover'>('local');
   const [discoveryVisited, setDiscoveryVisited] = useState(false);
   const [plugins, setPlugins] = useState<any[]>([]);
@@ -29,9 +31,7 @@ export function PluginsPage() {
       setParamValues((prev) => {
         const next = { ...prev };
         for (const p of list) {
-          next[p.name] ??= Object.fromEntries(
-            Object.entries(p.parametersSchema ?? {}).map(([k, s]: [string, any]) => [k, s.default ?? ''])
-          );
+          next[p.name] ??= readParameters(p);
         }
         return next;
       });
@@ -49,7 +49,7 @@ export function PluginsPage() {
     setRunningTasks({});
     return loadPlugins();
   }, [loadPlugins]);
-  const packageImport = usePluginImport(activeTab === 'local', refreshAfterImport);
+  const packageImport = usePluginImport(activeTab === 'local' && !detailName, refreshAfterImport);
 
   useEffect(() => {
     void loadPlugins();
@@ -123,13 +123,10 @@ export function PluginsPage() {
       return;
     }
     const taskId = `task-${Date.now()}`;
-    // 未配置导入目录时退化为相对路径 `.` 会导致插件校验拒绝（要求绝对路径）。
-    // 这里改用一个明确的占位名，让 Rust 侧基于 cwd 拼成绝对路径后落到可识别的目录。
-    const baseDir = settings.importDirectory || 'plugin-output';
-    const outputDir = `${baseDir}/plugin-output/${plugin.name}/${taskId}`;
+
     try {
       setRunningTasks((prev) => ({ ...prev, [taskId]: { progress: 0, message: '启动中...' } }));
-      const result = await api.runPlugin(plugin.name, video, paramValues[plugin.name] ?? {}, outputDir);
+      const result = await runPreview(plugin, video, settings.importDirectory, paramValues[plugin.name], taskId);
       setLogs((prev) => [...prev, `[OK] 完成：生成 ${result.marks.length} 个标注`]);
       setRunningTasks((prev) => {
         const next = { ...prev };
@@ -161,6 +158,7 @@ export function PluginsPage() {
   const selectedVideoId = useAppStore((state) => state.selectedVideoId);
   const selectedVideo = videos.find((v) => v.id === selectedVideoId) || videos[0] || null;
 
+  const detail = plugins.find(plugin => plugin.name === detailName);
   const handleTabChange = (key: React.Key) => {
     if (key !== 'local' && key !== 'discover') return;
     setActiveTab(key);
@@ -174,6 +172,18 @@ export function PluginsPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {detail && <section aria-labelledby="plugin-detail-heading" className="scrollbar-thin min-h-0 flex-1 overflow-y-auto p-8">
+        <Button variant="secondary" onPress={() => setDetailName(null)}>返回插件列表</Button>
+        <h1 id="plugin-detail-heading" className="my-4 text-2xl font-semibold">插件详情 · {detail.name}</h1>
+        <Section title="插件参数" description={resolveLocalizedText(detail.description, settings.language)}>
+          {Object.entries(detail.parametersSchema ?? {}).map(([key, schema]: [string, any]) => (
+            <PluginParamField key={key} pluginName={detail.name} paramKey={key} schema={schema} language={settings.language}
+              value={paramValues[detail.name]?.[key] ?? schema.default ?? ''} onChange={value => handleParamChange(detail.name, key, value)} />
+          ))}
+          <Button onPress={() => { saveParameters(detail.name, paramValues[detail.name] ?? {}); setDetailName(null); }}>保存参数</Button>
+        </Section>
+      </section>}
+      <div hidden={Boolean(detail)} className={!detail ? 'flex min-h-0 flex-1 flex-col' : undefined}>
       <header className="flex items-center justify-between gap-4 px-8 py-6">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">插件管理</h1>
@@ -273,8 +283,7 @@ export function PluginsPage() {
                         selectedVideo={selectedVideo}
                         runningTasks={runningTasks}
                         importing={packageImport.busy}
-                        paramValues={paramValues[plugin.name] ?? {}}
-                        onParamChange={handleParamChange}
+                        onDetails={() => setDetailName(plugin.name)}
                         onRun={handleRun}
                         onCancel={handleCancel}
                         onStop={handleStopPlugin}
@@ -323,6 +332,7 @@ export function PluginsPage() {
           </Tab>
         </Tabs>
       </main>
+      </div>
     </div>
   );
 }
@@ -333,8 +343,7 @@ interface PluginSectionProps {
   selectedVideo: any;
   runningTasks: Record<string, { progress: number; message: string }>;
   importing: boolean;
-  paramValues: Record<string, unknown>;
-  onParamChange: (pluginName: string, key: string, value: unknown) => void;
+  onDetails: () => void;
   onRun: (plugin: any, video: any) => void;
   onCancel: (pluginName: string, taskId: string) => void;
   onStop: (pluginName: string) => void;
@@ -346,12 +355,12 @@ function PluginSection({
   selectedVideo,
   runningTasks,
   importing,
-  paramValues,
-  onParamChange,
+  onDetails,
   onRun,
   onCancel,
   onStop,
 }: PluginSectionProps) {
+
   const isRunning = plugin.status === 'running';
   const isReady = plugin.status === 'ready';
   const isCrashed = plugin.status === 'crashed';
@@ -435,17 +444,7 @@ function PluginSection({
         </div>
       }
     >
-      {Object.entries(plugin.parametersSchema ?? {}).map(([key, schema]: [string, any]) => (
-        <PluginParamField
-          key={key}
-          pluginName={plugin.name}
-          paramKey={key}
-          schema={schema}
-          language={language}
-          value={paramValues[key] ?? schema.default ?? ''}
-          onChange={(value) => onParamChange(plugin.name, key, value)}
-        />
-      ))}
+      <Button variant="secondary" onPress={onDetails}>插件详情</Button>
     </Section>
   );
 }

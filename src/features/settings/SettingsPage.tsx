@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Button, FormField as Field, FormSection as Section, Input, Select, SelectItem, Switch } from '@/components/ui';
 import { UpdatePanel } from '@/components/UpdatePanel';
 import { useAppStore } from '@/stores/app';
+import { applyTheme } from '@/lib/theme';
 import { isTauri } from '@/lib/ipc';
 import type { ExportMode, Settings, Theme } from '@/types';
 import { AdvancedSettings } from './AdvancedSettings';
@@ -28,7 +29,7 @@ export function SettingsPage() {
   const [draft, setDraft] = useState<Settings>(settings);
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [attempted, setAttempted] = useState(false);
+
   const [saveError, setSaveError] = useState<string | null>(null);
   const summaryRef = useRef<HTMLDivElement>(null);
   const previousSettings = useRef(settings);
@@ -39,18 +40,23 @@ export function SettingsPage() {
     previousSettings.current = settings;
   }, [settings]);
 
+  useEffect(() => {
+    applyTheme(draft.theme);
+    return () => applyTheme(useAppStore.getState().settings.theme);
+  }, [draft.theme]);
+
   const patch = <K extends keyof Settings>(key: K, value: Settings[K]) => {
     setSaved(false);
     setSaveError(null);
     setDraft((current) => ({ ...current, [key]: value }));
   };
 
-  const errors: SettingsErrors = attempted ? validateSettingsDraft(draft) : {};
+  const errors: SettingsErrors = validateSettingsDraft(draft);
   const hasChanges = JSON.stringify(draft) !== JSON.stringify(settings);
   const errorKeys = Object.keys(errors);
 
   const save = async () => {
-    setAttempted(true);
+
     const found = validateSettingsDraft(draft);
     if (Object.keys(found).length > 0) {
       // 让摘要获得焦点，便于屏幕阅读器/键盘用户定位问题。
@@ -92,7 +98,7 @@ export function SettingsPage() {
             onPress={() => {
               setDraft(settings);
               setSaved(false);
-              setAttempted(false);
+
               setSaveError(null);
             }}
             isDisabled={!hasChanges || saving || installer.installing}
@@ -101,7 +107,7 @@ export function SettingsPage() {
           </Button>
           <Button
             onPress={() => void save()}
-            isDisabled={!desktop || !hasChanges || saving || installer.installing}
+            isDisabled={!desktop || !hasChanges || errorKeys.length > 0 || saving || installer.installing}
             isLoading={saving}
           >
             {saved && !hasChanges ? <Check className="h-4 w-4" /> : <Save className="h-4 w-4" />}

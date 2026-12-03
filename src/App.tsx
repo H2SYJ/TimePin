@@ -5,7 +5,7 @@ import { listenToSystemTheme } from '@/lib/theme';
 import { type ShortcutAction } from '@/lib/shortcuts';
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
 import { useAppStore } from '@/stores/app';
-import { cn } from '@/lib/utils';
+import { TitleBar } from '@/components/TitleBar';
 
 const LibraryPage = lazy(() => import('@/features/library/LibraryPage').then(({ LibraryPage }) => ({ default: LibraryPage })));
 const MarksPage = lazy(() => import('@/features/marks/MarksPage').then(({ MarksPage }) => ({ default: MarksPage })));
@@ -82,12 +82,12 @@ export default function App() {
     if (state.settings.theme === 'system') state.applyTheme();
   }), []);
 
-  if (loading) return <Loading />;
+
 
   return (
-    <div className={cn('flex h-screen min-h-0 overflow-hidden')}>
+    <div className="studio flex h-screen min-h-0 flex-col overflow-hidden"><TitleBar /><div className="flex min-h-0 flex-1">
       <Sidebar />
-      <ErrorBoundary>
+      {loading ? <Loading /> : <ErrorBoundary>
         <PageWrapper>
           {page === 'library' ? (
             <LibraryPage />
@@ -99,7 +99,7 @@ export default function App() {
             <SettingsPage />
           )}
         </PageWrapper>
-      </ErrorBoundary>
+      </ErrorBoundary>}</div>
     </div>
   );
 }

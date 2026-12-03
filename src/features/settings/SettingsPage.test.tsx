@@ -69,7 +69,7 @@ describe('advanced settings workspace', () => {
     render(<SettingsPage />);
     await ready();
     fireEvent.change(screen.getByRole('spinbutton', { name: '缩略图质量' }), { target: { value: '999' } });
-    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+    expect(screen.getByRole('button', { name: '保存设置' })).toBeDisabled();
     expect(api.saveSettings).not.toHaveBeenCalled();
     expect(screen.getByText(/请先修正以下 1 处/)).toBeInTheDocument();
     expect(screen.getAllByText(/缩略图质量必须是/).length).toBeGreaterThan(0);

@@ -12,9 +12,9 @@ import { ThemeToggle } from '@/components/ThemeToggle';
 type Page = 'library' | 'marks' | 'plugins' | 'settings';
 
 const navigation: Array<{ page: Page; label: string; icon: LucideIcon }> = [
-  { page: 'library', label: '视频库', icon: FolderOpen },
-  { page: 'marks', label: '标注', icon: MapPin },
-  { page: 'plugins', label: '插件', icon: Puzzle },
+  { page: 'library', label: '素材库', icon: FolderOpen },
+  { page: 'marks', label: '时间轴', icon: MapPin },
+  { page: 'plugins', label: '插件管理', icon: Puzzle },
 ];
 
 const bottomNavigation: Array<{ page: Page; label: string; icon: LucideIcon }> = [
@@ -40,14 +40,14 @@ function RailButton({
       aria-current={active ? 'page' : undefined}
       title={item.label}
       className={cn(
-        'group relative flex h-14 w-14 flex-col items-center justify-center gap-1 rounded-xl transition-colors',
+        'group relative flex min-h-11 w-full items-center justify-start gap-3 px-3 rounded-xl transition-colors',
         active
           ? 'bg-primary/15 text-primary'
           : 'text-default-400 hover:bg-default-100 hover:text-foreground',
       )}
     >
       <Icon className="h-5 w-5" aria-hidden="true" />
-      <span className="text-[10px] font-medium leading-none">{item.label}</span>
+      <span className="text-sm font-medium leading-none">{item.label}</span>
       {badge != null && badge > 0 && (
         <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold text-primary-foreground">
           {badge > 99 ? '99+' : badge}
@@ -64,16 +64,16 @@ export function Sidebar() {
   const videoCount = videos.length;
 
   return (
-    <aside className="flex h-full w-[72px] shrink-0 flex-col items-center border-r border-divider bg-default-50/50 py-4">
+    <aside className="flex h-full w-[152px] xl:w-[200px] shrink-0 flex-col items-center border-r border-divider bg-default-50/50 py-4">
       {/* Logo */}
-      <img
+      <div className="mb-6 flex items-center gap-2 text-xl font-bold"><img
         src="/logo.png"
         alt="TimePin"
-        className="mb-6 h-10 w-10 rounded-xl object-cover"
-      />
+        className="h-8 w-8 rounded-xl object-cover"
+      />TimePin</div>
 
       {/* 主导航 */}
-      <nav className="flex flex-col items-center gap-1" aria-label="主导航">
+      <nav className="flex w-full flex-col items-center gap-1 px-2" aria-label="主导航">
         {navigation.map((item) => (
           <RailButton
             key={item.page}

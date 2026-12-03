@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { Mark } from '@/types';
 import { formatTime } from './format';
 
@@ -7,17 +8,22 @@ interface MarksTimelineProps {
   pendingStart: number | null;
   currentTime: number;
   canSeek: boolean;
+  canEdit: boolean;
+  onPoint: () => void;
+  onInterval: () => void;
   onSeek: (time: number) => void;
 }
 
-export function MarksTimeline({ marks, duration, pendingStart, currentTime, canSeek, onSeek }: MarksTimelineProps) {
+export function MarksTimeline({ marks, duration, pendingStart, currentTime, canSeek, onSeek, canEdit, onPoint, onInterval }: MarksTimelineProps) {
+  const [menu, setMenu] = useState<number|null>(null);
   const percent = (time: number) => `${(Math.min(Math.max(time, 0), duration) / duration) * 100}%`;
 
   return (
     <div role="group" aria-label="标注轨道" className="rounded-xl border border-divider bg-background p-3">
       <p className="mb-3 text-xs text-default-500">上轨：时间点 · 下轨：区间 · 点击标注可跳转</p>
       {duration > 0 ? (
-        <div className="relative h-24 rounded-lg border border-divider bg-default-50">
+        <div className="relative h-24 rounded-lg border border-divider bg-default-50" onContextMenu={event=>{event.preventDefault(); if(!canEdit)return; const rect=event.currentTarget.getBoundingClientRect(); const time=Math.min(duration,Math.max(0,(event.clientX-rect.left)/rect.width*duration)); onSeek(time);setMenu(time);}}>
+          <input aria-label="播放位置" type="range" min={0} max={duration} step="0.001" value={currentTime} disabled={!canSeek} aria-valuetext={formatTime(currentTime)} onChange={e=>onSeek(Number(e.target.value))} className="absolute inset-0 h-full w-full cursor-ew-resize opacity-0 focus-visible:opacity-100"/>
           {marks.map((mark) => {
             const start = Math.min(Math.max(mark.startTime, 0), duration);
             const end = Math.min(Math.max(mark.endTime ?? mark.startTime, start), duration);
@@ -39,7 +45,8 @@ export function MarksTimeline({ marks, duration, pendingStart, currentTime, canS
           ) : null}
           <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 w-0.5 bg-foreground" style={{ left: percent(currentTime) }} />
         </div>
-      ) : <p className="text-sm text-default-500">视频时长不可用，时间轴尚未就绪。</p>}
+      ) : <p className="text-sm text-default-500">视频时长不可用，时间轴尚未就绪。<input type="range" aria-label="播放位置" disabled value={0} readOnly /></p>}
+      {menu !== null && canEdit && <div className="flex flex-wrap gap-2" onKeyDown={e=>{if(e.key==='Escape'){e.stopPropagation();setMenu(null);}}}><span>{formatTime(menu)}</span><button autoFocus onClick={()=>{onSeek(menu);onPoint();setMenu(null);}}>在此添加时间点</button><button onClick={()=>{onSeek(menu);onInterval();setMenu(null);}}>{pendingStart===null?'从此处开始区间':'在此完成区间'}</button><button onClick={()=>setMenu(null)}>取消</button></div>}
       <div className="mt-2 flex justify-between font-mono text-xs text-default-500"><span>{formatTime(0)}</span><span>{formatTime(duration)}</span></div>
     </div>
   );

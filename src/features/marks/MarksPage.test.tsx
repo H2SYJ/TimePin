@@ -85,7 +85,7 @@ describe('manual marks workspace', () => {
     fireEvent.durationChange(earlyPlayer);
     expect(screen.getByRole('button', { name: '添加时间点（M）' })).toBeDisabled();
     const player = readyPlayer(12.345678);
-    expect(player).toHaveAttribute('controls');
+    expect(player).not.toHaveAttribute('controls');
     expect(player).toHaveAttribute('src', video.path);
     // No timeupdate: command must read directly from the media element, not stale UI time.
     player.currentTime = 13.987654;
@@ -142,6 +142,12 @@ describe('manual marks workspace', () => {
     render(<MarksPage />);
     await loaded();
     const player = readyPlayer(10);
+    expect(player.controls).toBe(false);
+    const play = vi.spyOn(player, 'play').mockResolvedValue(undefined);
+    fireEvent.click(screen.getByRole('button', {name: '播放'}));
+    expect(play).toHaveBeenCalledOnce();
+    fireEvent.play(player);
+    expect(screen.getByRole('button', {name: '暂停'})).toBeEnabled();
     const slider = screen.getByRole('slider', { name: '播放位置' });
     player.currentTime = 11.375;
     fireEvent.timeUpdate(player);

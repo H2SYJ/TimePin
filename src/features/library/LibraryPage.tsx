@@ -81,7 +81,7 @@ export function LibraryPage() {
       <header className="flex items-center justify-between gap-4 px-8 py-6">
         <div>
           <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-semibold tracking-tight">视频库</h1>
+            <h1 className="text-2xl font-semibold tracking-tight">素材库</h1>
             <span className="rounded-full border border-divider bg-default-50 px-2.5 py-0.5 text-xs font-medium text-default-500">
               {videos.length} 个视频
             </span>
@@ -102,9 +102,10 @@ export function LibraryPage() {
 
       <div className="flex min-h-0 flex-1">
         <main className="scrollbar-thin min-w-0 flex-1 overflow-y-auto px-8 pb-8">
+          {videos.length > 0 && <div className="mb-5"><VideoDetail /></div>}
           <div
             className={cn(
-              'mb-6 flex min-h-36 flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed p-6 text-center transition-colors',
+              'mb-6 flex min-h-20 flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed p-6 text-center transition-colors',
               dragging
                 ? 'border-primary bg-primary/10'
                 : 'border-divider/60 bg-default-50/50',
@@ -136,15 +137,13 @@ export function LibraryPage() {
               </div>
             </Card>
           ) : (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+            <div className="grid gap-2">
               {videos.map((video) => <VideoCard key={video.id} video={video} />)}
             </div>
           )}
         </main>
 
-        <aside className="scrollbar-thin hidden w-[340px] shrink-0 overflow-y-auto border-l border-divider bg-default-50/50 p-6 lg:block xl:w-[380px] 2xl:w-[420px]">
-          <VideoDetail />
-        </aside>
+
       </div>
     </div>
   );
