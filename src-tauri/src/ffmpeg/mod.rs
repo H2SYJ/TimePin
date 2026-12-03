@@ -205,12 +205,30 @@ fn probe_source(
     start: f64,
     end: f64,
 ) -> Result<ProbeInfo, Box<dyn std::error::Error>> {
+    // 流信息与关键帧索引分两次探测：`-select_streams v:0` 会把音频流
+    // 从 `-show_streams` 输出里过滤掉，导致 has_audio 误判为 false 而
+    // 丢失整条音轨（验收 P0）。流信息探测不限制流选择，成本可忽略。
+    let streams_output = Command::new(ffprobe)
+        .args([
+            OsString::from("-v"),
+            OsString::from("error"),
+            OsString::from("-print_format"),
+            OsString::from("json"),
+            OsString::from("-show_streams"),
+            input.as_os_str().to_os_string(),
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    if !streams_output.status.success() {
+        let stderr = String::from_utf8_lossy(&streams_output.stderr);
+        return Err(format!("FFprobe 流信息探测失败：{}", stderr.trim()).into());
+    }
+
     let mut args: Vec<OsString> = vec![
         "-v".into(),
         "error".into(),
         "-print_format".into(),
         "json".into(),
-        "-show_streams".into(),
         "-show_frames".into(),
         "-select_streams".into(),
         "v:0".into(),
@@ -227,26 +245,29 @@ fn probe_source(
     }
     args.push(input.as_os_str().to_os_string());
 
-    let output = Command::new(ffprobe)
+    let frames_output = Command::new(ffprobe)
         .args(&args)
         .stdin(Stdio::null())
         .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !frames_output.status.success() {
+        let stderr = String::from_utf8_lossy(&frames_output.stderr);
         return Err(format!("FFprobe 探测失败：{}", stderr.trim()).into());
     }
 
-    parse_probe_output(&output.stdout, start, end)
+    parse_probe_output(&streams_output.stdout, &frames_output.stdout, start, end)
 }
 
 fn parse_probe_output(
-    json: &[u8],
+    streams_json: &[u8],
+    frames_json: &[u8],
     range_start: f64,
     range_end: f64,
 ) -> Result<ProbeInfo, Box<dyn std::error::Error>> {
-    let value: serde_json::Value =
-        serde_json::from_slice(json).map_err(|error| format!("FFprobe 输出不是有效 JSON：{error}"))?;
+    let value: serde_json::Value = serde_json::from_slice(streams_json)
+        .map_err(|error| format!("FFprobe 流信息输出不是有效 JSON：{error}"))?;
+    let frames_value: serde_json::Value = serde_json::from_slice(frames_json)
+        .map_err(|error| format!("FFprobe 输出不是有效 JSON：{error}"))?;
 
     let streams = value
         .get("streams")
@@ -280,7 +301,7 @@ fn parse_probe_output(
         .any(|stream| stream.get("codec_type").and_then(|t| t.as_str()) == Some("audio"));
 
     let mut keyframes = Vec::new();
-    if let Some(frames) = value.get("frames").and_then(|frames| frames.as_array()) {
+    if let Some(frames) = frames_value.get("frames").and_then(|frames| frames.as_array()) {
         for frame in frames {
             let is_key = frame
                 .get("key_frame")
@@ -428,13 +449,17 @@ fn encode_profile(codec_name: &str, pix_fmt: &str) -> EncodeProfile {
             video_encoder: "mpeg4",
             concat_safe: pix_concat_safe,
         },
+        // vp9 / av1 不走三段拼接：实测 vp9 流复制段经 concat demuxer
+        // 拼接后包 duration 被改写为半帧（r_frame_rate 30/1 → 60/1，
+        // CFR 转码管线会复制帧），拼接点半帧 pts 压缩也无法消除，即
+        // mp4 容器层无法保真。回退整段重编码，正确性优先；av1 同源理。
         "vp9" => EncodeProfile {
             video_encoder: "libvpx-vp9",
-            concat_safe: pix_concat_safe,
+            concat_safe: false,
         },
         "av1" => EncodeProfile {
             video_encoder: "libaom-av1",
-            concat_safe: pix_concat_safe,
+            concat_safe: false,
         },
         _ => EncodeProfile {
             video_encoder: "libx264",
@@ -504,6 +529,13 @@ fn export_frame_accurate_one(
 }
 
 /// 按三段方案导出：首段/尾段重编码 + 中间段流复制 + concat 拼接。
+/// 视频与音频分两条线：分段与拼接只处理视频，音频整段单独提取后
+/// 在最后一步混流。原因（实证）：
+///   1. 音频流参与分段会让 concat demuxer 的时间轴算术被各段 AAC
+///      priming 起点偏移污染，产出包 duration 被压缩到四分之一
+///      （vp9 源 r_frame_rate 30/1 → 120/1），纯视频分段则逐帧精确；
+///   2. 分段 AAC 各自带 priming/编辑列表补偿，拼接点留下约 30ms
+///      静音断层；整段一次编码只有一个起点，不存在接缝。
 fn export_concat_segments(
     ffmpeg: &Path,
     input: &Path,
@@ -520,7 +552,19 @@ fn export_concat_segments(
     let copy_start = plan.head_end.unwrap_or(start);
     let copy_end = plan.tail_start.unwrap_or(end);
 
-    // 首段：[start, copy_start) 重编码。
+    // 音频整段提取（先于分段，失败尽早暴露）。输入侧 -ss + atrim 让
+    // 采样边界精确且不与视频关键帧切点对齐。
+    let audio_track = if probe.has_audio {
+        let track = temp_dir.path("audio.m4a");
+        let args = build_audio_extract_args(input, start, end, &track);
+        run_ffmpeg(ffmpeg, &args)
+            .map_err(|error| format!("音频提取失败（{} – {} 秒）：{error}", start, end))?;
+        Some(track)
+    } else {
+        None
+    };
+
+    // 首段：[start, copy_start) 重编码（纯视频）。
     if copy_start - start > probe.frame_duration / 2.0 {
         let segment = temp_dir.path(format!("seg-{:05}.mp4", segment_paths.len()));
         let args = build_reencode_args(
@@ -528,7 +572,7 @@ fn export_concat_segments(
             start,
             copy_start - start,
             profile.video_encoder,
-            probe.has_audio,
+            false,
             &segment,
         );
         run_ffmpeg(ffmpeg, &args)
@@ -536,15 +580,14 @@ fn export_concat_segments(
         segment_paths.push(segment);
     }
 
-    // 中间段：[copy_start, copy_end) 流复制。起点是关键帧，切点精确；
-    // 音频同时转码为 AAC，保证三段拼接时音频参数一致。
+    // 中间段：[copy_start, copy_end) 流复制（纯视频）。起点是关键帧，
+    // 切点精确。
     {
         let segment = temp_dir.path(format!("seg-{:05}.mp4", segment_paths.len()));
         let args = build_middle_copy_args(
             input,
             copy_start,
             copy_end - copy_start,
-            probe.has_audio,
             probe.frame_duration,
             &segment,
         );
@@ -553,7 +596,7 @@ fn export_concat_segments(
         segment_paths.push(segment);
     }
 
-    // 尾段：[copy_end, end) 重编码。
+    // 尾段：[copy_end, end) 重编码（纯视频）。
     if end - copy_end > probe.frame_duration / 2.0 {
         let segment = temp_dir.path(format!("seg-{:05}.mp4", segment_paths.len()));
         let args = build_reencode_args(
@@ -561,7 +604,7 @@ fn export_concat_segments(
             copy_end,
             end - copy_end,
             profile.video_encoder,
-            probe.has_audio,
+            false,
             &segment,
         );
         run_ffmpeg(ffmpeg, &args)
@@ -573,11 +616,23 @@ fn export_concat_segments(
         return Err("帧精确切分未能产生任何分段，请检查输入区间".into());
     }
 
-    // concat demuxer 拼接（全程流复制，不重编码）。
+    // concat demuxer 拼接视频轨（全程流复制，不重编码）。
     let concat_list = temp_dir.path("concat.txt");
     write_concat_list(&concat_list, &segment_paths)?;
-    let args = build_concat_args(&concat_list, output);
-    run_ffmpeg(ffmpeg, &args).map_err(|error| format!("分段拼接失败：{error}"))?;
+    match &audio_track {
+        None => {
+            let args = build_concat_args(&concat_list, output);
+            run_ffmpeg(ffmpeg, &args).map_err(|error| format!("分段拼接失败：{error}"))?;
+        }
+        Some(audio) => {
+            // 有音频时先拼出纯视频，再与整段音轨混流。
+            let video_only = temp_dir.path("video-concat.mp4");
+            let args = build_concat_args(&concat_list, &video_only);
+            run_ffmpeg(ffmpeg, &args).map_err(|error| format!("分段拼接失败：{error}"))?;
+            let args = build_mux_args(&video_only, audio, output);
+            run_ffmpeg(ffmpeg, &args).map_err(|error| format!("音视频混流失败：{error}"))?;
+        }
+    }
 
     Ok(())
 }
@@ -611,8 +666,15 @@ fn build_reencode_args(
         // 质量优先但控制耗时；拼接段通常只有几秒钟。
         "-crf".into(),
         "18".into(),
-        "-preset".into(),
-        "veryfast".into(),
+    ]);
+    // 速度档各编码器不互通：x264/x265/mpeg4 用 -preset，libvpx/libaom
+    // 用 -cpu-used/-usage 系参数（传 -preset 会被静默忽略并回退到最慢档）。
+    match video_encoder {
+        "libvpx-vp9" => args.extend(["-deadline".into(), "good".into(), "-cpu-used".into(), "3".into()]),
+        "libaom-av1" => args.extend(["-cpu-used".into(), "6".into()]),
+        _ => args.extend(["-preset".into(), "veryfast".into()]),
+    }
+    args.extend([
         // 与流复制中间段拼接的对齐约束：8bit 420、闭 GOP、无 B 帧
         // 引用跨段边界（BFRef 越界会造成花屏）。
         "-pix_fmt".into(),
@@ -666,7 +728,6 @@ fn build_middle_copy_args(
     input: &Path,
     start: f64,
     duration: f64,
-    has_audio: bool,
     frame_duration: f64,
     output: &Path,
 ) -> Vec<OsString> {
@@ -677,7 +738,7 @@ fn build_middle_copy_args(
     // 实证依据：ffmpeg 9.1 上 open-GOP x264 源，-t 单独使用会溢出 2+ 帧，
     // 加 trim BSF 后拼接结果 120/120 帧且内容与源逐帧一致。
     let trim_end_ms = ((duration - frame_duration / 2.0) * 1000.0).max(0.0).round() as i64;
-    let mut args: Vec<OsString> = vec![
+    let args: Vec<OsString> = vec![
         "-y".into(),
         "-ss".into(),
         format!("{start:.6}").into(),
@@ -687,19 +748,8 @@ fn build_middle_copy_args(
         format!("{:.6}", duration + frame_duration).into(),
         "-map".into(),
         "0:v:0".into(),
-    ];
-    if has_audio {
-        args.extend(["-map".into(), "0:a:0?".into()]);
-    }
-    args.extend([
         "-c:v".into(),
         "copy".into(),
-        // 音频统一转 AAC：与重编码段参数一致，避免拼接处音画错位。
-    ]);
-    if has_audio {
-        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
-    }
-    args.extend([
         "-bsf:v".into(),
         format!("trim=end_type=msec_pt:end={trim_end_ms}").into(),
         "-video_track_timescale".into(),
@@ -709,8 +759,56 @@ fn build_middle_copy_args(
         "-movflags".into(),
         "+faststart+negative_cts_offsets".into(),
         output.as_os_str().to_os_string(),
-    ]);
+    ];
     args
+}
+
+/// 整段音轨提取：输入侧 -ss + atrim 重采样对齐片段边界，只编码一次，：输入侧 -ss + atrim 重采样对齐片段边界，只编码一次，
+/// 避免分段 AAC priming 在拼接点产生静音断层。
+fn build_audio_extract_args(input: &Path, start: f64, end: f64, output: &Path) -> Vec<OsString> {
+    vec![
+        "-y".into(),
+        "-ss".into(),
+        format!("{start:.6}").into(),
+        "-i".into(),
+        input.as_os_str().to_os_string(),
+        "-t".into(),
+        format!("{:.6}", end - start).into(),
+        "-map".into(),
+        "0:a:0".into(),
+        "-vn".into(),
+        "-af".into(),
+        format!("atrim=0:{:.6},asetpts=PTS-STARTPTS", end - start).into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "192k".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        output.as_os_str().to_os_string(),
+    ]
+}
+
+/// 拼接完成的纯视频与整段音轨混流。视频/音频均为流复制，不重编码。
+fn build_mux_args(video: &Path, audio: &Path, output: &Path) -> Vec<OsString> {
+    vec![
+        "-y".into(),
+        "-i".into(),
+        video.as_os_str().to_os_string(),
+        "-i".into(),
+        audio.as_os_str().to_os_string(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "1:a:0".into(),
+        "-c".into(),
+        "copy".into(),
+        "-video_track_timescale".into(),
+        "12800".into(),
+        "-movflags".into(),
+        "+faststart+negative_cts_offsets".into(),
+        output.as_os_str().to_os_string(),
+    ]
 }
 
 /// concat demuxer 输入清单。路径中的 `\`、`'` 需要按 demuxer 规则转义。
@@ -857,19 +955,23 @@ mod tests {
 
     #[test]
     fn parses_probe_output_keyframes_and_stream_params() {
-        let json = br#"{
-          "frames": [
-            {"key_frame": 1, "pkt_pts_time": "0.000000"},
-            {"key_frame": 1, "pkt_pts_time": "2.000000"},
-            {"key_frame": 0, "pkt_pts_time": "3.000000"},
-            {"key_frame": 1, "pts_time": "4.000000"}
-          ],
+        // 流信息与关键帧分两次探测：frames JSON 里不含 streams（只选 v:0
+        // 时 ffprobe 连 streams 一起过滤，曾导致 has_audio 误判丢失音轨）。
+        let streams_json = br#"{
           "streams": [
             {"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "avg_frame_rate": "30/1"},
             {"codec_type": "audio", "codec_name": "aac"}
           ]
         }"#;
-        let probe = parse_probe_output(json, 1.0, 9.0).expect("probe");
+        let frames_json = br#"{
+          "frames": [
+            {"key_frame": 1, "pkt_pts_time": "0.000000"},
+            {"key_frame": 1, "pkt_pts_time": "2.000000"},
+            {"key_frame": 0, "pkt_pts_time": "3.000000"},
+            {"key_frame": 1, "pts_time": "4.000000"}
+          ]
+        }"#;
+        let probe = parse_probe_output(streams_json, frames_json, 1.0, 9.0).expect("probe");
         assert_eq!(probe.codec_name, "h264");
         assert_eq!(probe.pix_fmt, "yuv420p");
         assert!(probe.has_audio);
@@ -879,8 +981,9 @@ mod tests {
 
     #[test]
     fn probe_parse_requires_video_stream() {
-        let json = br#"{"frames": [], "streams": [{"codec_type": "audio"}]}"#;
-        assert!(parse_probe_output(json, 0.0, 5.0).is_err());
+        let streams_json = br#"{"streams": [{"codec_type": "audio"}]}"#;
+        let frames_json = br#"{"frames": []}"#;
+        assert!(parse_probe_output(streams_json, frames_json, 0.0, 5.0).is_err());
     }
 
     #[test]
@@ -1061,6 +1164,17 @@ mod tests {
             "end error: last pts {last} vs expected {end_last_expected}"
         );
 
+        // 帧率元数据保真回归：拼接产物的 r_frame_rate 必须是源帧率
+        // 30/1。音频流参与分段曾污染 concat 时间轴算术，产出包 duration
+        // 被压缩导致帧率倍增（验收 P1-1），此处硬断言防回归。
+        let probe = Command::new(ffprobe)
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0"])
+            .arg(&output)
+            .output()
+            .expect("ffprobe r_frame_rate");
+        let rate = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+        assert_eq!(rate, "30/1", "导出帧率元数据损坏：{rate}");
+
         // 验收5：原视频哈希不变。
         assert_eq!(sha256(&source), source_hash_before);
 
@@ -1137,6 +1251,10 @@ mod tests {
             .find(|s| s["codec_type"].as_str() == Some("video"))
             .and_then(|s| s["start_time"].as_str())
             .and_then(|t| t.parse::<f64>().ok());
+        // 硬断言：音频流必须存在。此前 `if let` 允许无音轨时空洞通过，
+        // 掩盖了 `-select_streams v:0` 探测过滤掉音频流的 P0 缺陷。
+        assert!(audio_first.is_some(), "导出产物缺少音频流");
+        assert!(video_first.is_some(), "导出产物缺少视频流");
         if let (Some(audio), Some(video)) = (audio_first, video_first) {
             assert!(
                 (audio - video).abs() < 0.5,
