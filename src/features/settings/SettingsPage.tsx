@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Button, FormField as Field, FormSection as Section, Input, Select, SelectItem, Switch } from '@/components/ui';
 import { UpdatePanel } from '@/components/UpdatePanel';
 import { useAppStore } from '@/stores/app';
+import { applyTheme } from '@/lib/theme';
 import { isTauri } from '@/lib/ipc';
 import type { ExportMode, Settings, Theme } from '@/types';
 import { AdvancedSettings } from './AdvancedSettings';
@@ -38,6 +39,11 @@ export function SettingsPage() {
     setDraft((current) => mergeSettingsDraft(current, previous, settings));
     previousSettings.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    applyTheme(draft.theme);
+    return () => applyTheme(useAppStore.getState().settings.theme);
+  }, [draft.theme]);
 
   const patch = <K extends keyof Settings>(key: K, value: Settings[K]) => {
     setSaved(false);

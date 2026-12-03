@@ -12,30 +12,7 @@ export default {
     extend: {
       colors: {
         border: 'hsl(var(--border))',
-        input: 'hsl(var(--input))',
         ring: 'hsl(var(--ring))',
-        background: 'hsl(var(--background))',
-        foreground: 'hsl(var(--foreground))',
-        primary: {
-          DEFAULT: 'hsl(var(--primary))',
-          foreground: 'hsl(var(--primary-foreground))',
-        },
-        secondary: {
-          DEFAULT: 'hsl(var(--secondary))',
-          foreground: 'hsl(var(--secondary-foreground))',
-        },
-        muted: {
-          DEFAULT: 'hsl(var(--muted))',
-          foreground: 'hsl(var(--muted-foreground))',
-        },
-        accent: {
-          DEFAULT: 'hsl(var(--accent))',
-          foreground: 'hsl(var(--accent-foreground))',
-        },
-        destructive: {
-          DEFAULT: 'hsl(var(--destructive))',
-          foreground: 'hsl(var(--destructive-foreground))',
-        },
       },
       borderRadius: {
         lg: '10px',
@@ -45,17 +22,20 @@ export default {
       },
       fontFamily: {
         sans: [
-          'JetBrains Mono',
+          'Segoe UI',
           'PingFang SC',
           'Hiragino Sans GB',
           'Microsoft YaHei',
           'Noto Sans CJK SC',
           'Source Han Sans SC',
           'WenQuanYi Micro Hei',
-          'monospace',
+          'sans-serif',
         ],
       },
     },
   },
-  plugins: [heroui()],
+  plugins: [heroui({ themes: {
+    light: { colors: { background: '#f4f5f7', foreground: '#18202b', content1: '#ffffff', divider: '#ccd1d8', primary: { DEFAULT: '#225392', foreground: '#ffffff' } } },
+    dark: { colors: { background: '#141820', foreground: '#edf1f5', content1: '#1c222c', divider: '#37404d', primary: { DEFAULT: '#a6c8ff', foreground: '#122542' } } },
+  } })],
 };

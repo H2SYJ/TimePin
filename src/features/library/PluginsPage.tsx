@@ -5,6 +5,7 @@ import { GitHubPluginDiscovery } from './GitHubPluginDiscovery';
 import { useAppStore } from '@/stores/app';
 import { api } from '@/lib/ipc';
 import { Loader2, Play, Square, RotateCcw, Trash2, RefreshCw, AlertTriangle, CheckCircle, XCircle, Code, UploadCloud } from 'lucide-react';
+import { readParameters, runPreview, saveParameters } from './pluginPreview';
 import { usePluginImport } from './usePluginImport';
 import { cn } from '@/lib/utils';
 import { inferParamKind, type PluginParamSchema } from '@/types';
@@ -29,9 +30,7 @@ export function PluginsPage() {
       setParamValues((prev) => {
         const next = { ...prev };
         for (const p of list) {
-          next[p.name] ??= Object.fromEntries(
-            Object.entries(p.parametersSchema ?? {}).map(([k, s]: [string, any]) => [k, s.default ?? ''])
-          );
+          next[p.name] ??= readParameters(p);
         }
         return next;
       });
@@ -123,13 +122,10 @@ export function PluginsPage() {
       return;
     }
     const taskId = `task-${Date.now()}`;
-    // 未配置导入目录时退化为相对路径 `.` 会导致插件校验拒绝（要求绝对路径）。
-    // 这里改用一个明确的占位名，让 Rust 侧基于 cwd 拼成绝对路径后落到可识别的目录。
-    const baseDir = settings.importDirectory || 'plugin-output';
-    const outputDir = `${baseDir}/plugin-output/${plugin.name}/${taskId}`;
+
     try {
       setRunningTasks((prev) => ({ ...prev, [taskId]: { progress: 0, message: '启动中...' } }));
-      const result = await api.runPlugin(plugin.name, video, paramValues[plugin.name] ?? {}, outputDir);
+      const result = await runPreview(plugin, video, settings.importDirectory, paramValues[plugin.name], taskId);
       setLogs((prev) => [...prev, `[OK] 完成：生成 ${result.marks.length} 个标注`]);
       setRunningTasks((prev) => {
         const next = { ...prev };
@@ -352,6 +348,7 @@ function PluginSection({
   onCancel,
   onStop,
 }: PluginSectionProps) {
+  const [details, setDetails] = useState(false);
   const isRunning = plugin.status === 'running';
   const isReady = plugin.status === 'ready';
   const isCrashed = plugin.status === 'crashed';
@@ -435,7 +432,8 @@ function PluginSection({
         </div>
       }
     >
-      {Object.entries(plugin.parametersSchema ?? {}).map(([key, schema]: [string, any]) => (
+      <Button variant="secondary" onPress={()=>setDetails(!details)}>{details ? '返回插件列表' : '插件详情'}</Button>
+      {details && <div className="space-y-4"><h3>插件参数 · {plugin.name}</h3>{Object.entries(plugin.parametersSchema ?? {}).map(([key, schema]: [string, any]) => (
         <PluginParamField
           key={key}
           pluginName={plugin.name}
@@ -445,7 +443,7 @@ function PluginSection({
           value={paramValues[key] ?? schema.default ?? ''}
           onChange={(value) => onParamChange(plugin.name, key, value)}
         />
-      ))}
+      ))}<Button onPress={()=>{ saveParameters(plugin.name, paramValues); setDetails(false); }}>保存参数</Button></div>}
     </Section>
   );
 }

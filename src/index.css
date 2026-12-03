@@ -3,43 +3,8 @@
 @tailwind utilities;
 
 @layer base {
-  :root {
-    /* 方案 B 浅色：明亮清爽、柔和卡片、紫罗兰强调 — 对应原型 C */
-    --background: 240 10% 97%;
-    --foreground: 240 12% 12%;
-    --primary: 246 82% 58%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 240 10% 92%;
-    --secondary-foreground: 240 12% 20%;
-    --muted: 240 10% 92%;
-    --muted-foreground: 240 8% 45%;
-    --accent: 240 12% 95%;
-    --accent-foreground: 246 82% 48%;
-    --destructive: 0 62% 52%;
-    --destructive-foreground: 0 0% 100%;
-    --border: 240 8% 85%;
-    --input: 240 8% 85%;
-    --ring: 246 82% 58%;
-  }
-
-  .dark {
-    /* 方案 B：Linear/Raycast 级深色 — 近黑底 + 软卡片 + 紫罗兰强调 */
-    --background: 240 11% 6%;
-    --foreground: 240 12% 96%;
-    --primary: 246 82% 68%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 240 10% 11%;
-    --secondary-foreground: 240 12% 92%;
-    --muted: 240 10% 11%;
-    --muted-foreground: 240 8% 60%;
-    --accent: 240 12% 14%;
-    --accent-foreground: 246 82% 78%;
-    --destructive: 0 62% 52%;
-    --destructive-foreground: 0 0% 100%;
-    --border: 240 8% 14%;
-    --input: 240 8% 14%;
-    --ring: 246 82% 68%;
-  }
+  :root { --border: 215 14% 82%; --ring: 214 63% 36%; }
+  .dark { --border: 215 17% 26%; --ring: 217 100% 83%; }
 
   * {
     @apply border-divider;
@@ -62,6 +27,13 @@
   }
 }
 
+.studio h1 { font-size: clamp(1.9rem, 3vw, 2.75rem); letter-spacing: -.05em; }
+.studio button, .studio select { min-height: 44px; min-width: 44px; }
+.studio :focus-visible { outline: 3px solid hsl(var(--ring)); outline-offset: 2px; }
+.studio video[aria-label$="标注播放器"]::-webkit-media-controls-timeline { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
 @layer utilities {
   .scrollbar-thin {
     scrollbar-width: thin;

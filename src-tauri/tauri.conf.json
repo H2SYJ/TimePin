@@ -18,6 +18,7 @@
         "height": 800,
         "minWidth": 1024,
         "minHeight": 720,
+        "decorations": false,
         "resizable": true,
         "fullscreen": false,
         "center": true

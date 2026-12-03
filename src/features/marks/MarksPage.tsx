@@ -8,6 +8,7 @@ import type { VideoInfo } from '@/types';
 import { ExportPanel } from './ExportPanel';
 import { formatTime, manualMark, normalizeInterval } from './format';
 import { MarksList } from './MarksList';
+import { PluginPreview } from './PluginPreview';
 import { MarksTimeline } from './MarksTimeline';
 import { useMarksShortcuts } from './useMarksShortcuts';
 import { useSegmentExport } from './useSegmentExport';
@@ -153,15 +154,12 @@ function MarksWorkspace({ video }: { video: VideoInfo }) {
             : duration <= 0 ? <p role="alert" className="text-sm text-warning">视频时长不可用，无法打标或跳转。请检查文件。</p> : null}
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-4 text-sm">
-              <label htmlFor={`seek-${video.id}`} className="font-medium">播放位置</label>
-              <output htmlFor={`seek-${video.id}`} className="font-mono text-xs tabular-nums text-default-500">{formatTime(currentTime)} / {formatTime(duration)}</output>
+              <PluginPreview video={video} />
+              <output className="font-mono text-xs tabular-nums text-default-500">{formatTime(currentTime)} / {formatTime(duration)}</output>
             </div>
-            <input id={`seek-${video.id}`} type="range" min={0} max={duration || 1} step="0.001"
-              value={Math.min(Math.max(currentTime, 0), duration || 1)} disabled={!canSeek}
-              aria-valuetext={formatTime(currentTime)} onChange={(event) => seek(Number(event.target.value))}
-              className="h-8 w-full cursor-pointer accent-primary disabled:cursor-not-allowed" />
+
           </div>
-          <MarksTimeline marks={marks} duration={duration} currentTime={currentTime} pendingStart={pendingStart} canSeek={canSeek} onSeek={seek} />
+          <MarksTimeline marks={marks} duration={duration} currentTime={currentTime} pendingStart={pendingStart} canSeek={canSeek} onSeek={seek} canEdit={canEdit} onPoint={addPoint} onInterval={toggleInterval} />
           <div className="flex flex-wrap gap-3">
             <Button isDisabled={!canEdit} onPress={addPoint}><Plus className="h-4 w-4" aria-hidden="true" />添加时间点（M）</Button>
             <Button variant="secondary" isDisabled={!canEdit} onPress={toggleInterval}><Scissors className="h-4 w-4" aria-hidden="true" />{pendingStart === null ? '开始区间（R）' : '完成区间（R）'}</Button>
@@ -208,7 +206,7 @@ export function MarksPage() {
           <p className="mt-1.5 text-sm text-default-500">{video ? '播放、定位并管理时间点与区间' : '请先导入并选择一个视频'}</p>
         </div>
         {video ? <div className="flex max-w-full items-center gap-3">
-          <label htmlFor="marks-video" className="shrink-0 text-sm font-medium">当前视频</label>
+          <Button variant="ghost" onPress={()=>useAppStore.getState().setPage('library')}>返回素材库</Button><label htmlFor="marks-video" className="shrink-0 text-sm font-medium">当前视频</label>
           <select
             id="marks-video"
             value={video.id}

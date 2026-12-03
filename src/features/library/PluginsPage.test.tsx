@@ -4,6 +4,8 @@ import { api } from '@/lib/ipc';
 import { useAppStore } from '@/stores/app';
 import type { DiscoveredPlugin, GitHubSession, PluginInfo, VideoInfo } from '@/types';
 import { __resetGitHubDiscoverySessionState } from './GitHubPluginDiscovery';
+import { PluginPreview } from '../marks/PluginPreview';
+import { useMarksStore } from '@/stores/marks';
 import { PluginsPage } from './PluginsPage';
 
 const localPlugin: PluginInfo = {
@@ -104,6 +106,7 @@ describe('插件管理本地/发现导航', () => {
     expect(await screen.findByRole('heading', { name: localPlugin.name })).toBeVisible();
     expect(screen.getByRole('tab', { name: '本地插件' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('tab', { name: '发现插件' })).toHaveAttribute('aria-selected', 'false');
+    fireEvent.click(screen.getByRole('button', { name: '插件详情' }));
     expect(screen.getByDisplayValue('默认名称')).toBeVisible();
     expect(screen.getByRole('button', { name: '运行' })).toBeEnabled();
     expect(api.getGitHubSession).not.toHaveBeenCalled();
@@ -185,13 +188,33 @@ describe('插件管理本地/发现导航', () => {
     expect(api.discoverGitHubPlugins).toHaveBeenCalledTimes(searchesBeforeReturning);
   });
 
+  it('时间轴运行使用已保存参数，结果仅预览', async () => {
+    const { unmount } = render(<PluginsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: '插件详情' }));
+    fireEvent.change(screen.getByDisplayValue('默认名称'), { target: { value: '回看' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存参数' }));
+    unmount();
+    const before = useMarksStore.getState().entries;
+    vi.mocked(api.runPlugin).mockResolvedValue({ protocolVersion:'1',pluginName:localPlugin.name,marks:[{id:'1',startTime:30,endTime:null,label:'回看 1',color:null,sourcePlugin:localPlugin.name,thumbnailPath:null,metadata:{},confidence:1}],logs:[],evidencePaths:[] });
+    render(<PluginPreview video={video} />);
+    fireEvent.click(screen.getByRole('button', {name:'插件'}));
+    const run = await screen.findByRole('button', {name:'运行插件'});
+    await waitFor(()=>expect(run).toBeEnabled());
+    fireEvent.click(run);
+    expect(await screen.findByText(/回看 1/)).toBeVisible();
+    expect(api.runPlugin).toHaveBeenCalledWith(localPlugin.name,video,{label:'回看',threshold:0.5},expect.any(String));
+    expect(useMarksStore.getState().entries).toBe(before);
+  });
+
   it('切换后保留本地编辑参数，仍可对所选视频执行插件', async () => {
     render(<PluginsPage />);
     await screen.findByRole('heading', { name: localPlugin.name });
+    fireEvent.click(screen.getByRole('button', { name: '插件详情' }));
     fireEvent.change(screen.getByDisplayValue('默认名称'), { target: { value: '精彩片段' } });
     fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '0.8' } });
     await openDiscovery();
     fireEvent.click(screen.getByRole('tab', { name: '本地插件' }));
+    fireEvent.click(await screen.findByRole('button', { name: '插件详情' }));
     expect(await screen.findByDisplayValue('精彩片段')).toBeVisible();
     expect(screen.getByRole('spinbutton')).toHaveValue(0.8);
     fireEvent.click(screen.getByRole('button', { name: '运行' }));

@@ -46,26 +46,26 @@ export const VideoCard = memo(function VideoCard({ video }: { video: VideoInfo }
       aria-pressed={selected}
       onClick={() => selectVideo(video.id)}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
+        if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
           event.preventDefault();
           selectVideo(video.id);
         }
       }}
       className={cn(
-        'group cursor-pointer overflow-hidden rounded-2xl',
+        'group grid cursor-pointer grid-cols-[120px_minmax(0,1fr)] overflow-hidden rounded-xl',
         selected
           ? 'border-primary bg-primary/[0.06] ring-2 ring-primary/30'
           : 'border-divider bg-default-50/50 hover:border-default-300 hover:bg-default-100/60',
       )}
     >
-      <div className="relative aspect-video overflow-hidden bg-default-100">
+      <div className="relative h-full overflow-hidden bg-default-100">
         <Thumbnail video={video} />
         <span className="absolute bottom-2 right-2 rounded-md bg-black/70 px-2 py-1 text-xs font-medium tabular-nums text-white backdrop-blur-sm">
           {formatDuration(video.duration)}
         </span>
       </div>
 
-      <CardBody className="space-y-3 p-4">
+      <CardBody className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] items-center gap-x-4 px-4 py-1">
         <div className="flex items-start justify-between gap-2">
           <h3 className="min-w-0 flex-1 truncate text-sm font-semibold" title={video.name}>
             {video.name}
@@ -79,7 +79,7 @@ export const VideoCard = memo(function VideoCard({ video }: { video: VideoInfo }
           <span>{formatFileSize(video.fileSize)}</span>
         </div>
 
-        <div className="flex items-center justify-between border-t border-divider/60 pt-3">
+        <div className="col-span-2 flex items-center justify-between">
           <span
             className="truncate text-xs text-default-400"
             title={video.sourcePath || video.path}

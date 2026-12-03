@@ -11,7 +11,7 @@ function MetaRow({ icon: Icon, label, value }: {
   value: string;
 }) {
   return (
-    <div className="flex items-center justify-between gap-4 border-b border-divider py-3 last:border-b-0">
+    <div className="flex items-center justify-between gap-4 border-b border-divider py-1 last:border-b-0">
       <span className="flex items-center gap-2 text-sm text-default-500">
         <Icon className="h-4 w-4" aria-hidden="true" />
         {label}
@@ -47,8 +47,8 @@ export function VideoDetail() {
   const sourcePath = video.sourcePath || video.path;
 
   return (
-    <Card className="overflow-hidden rounded-2xl border-divider bg-default-50/50">
-      <CardHeader className="p-4 pb-0">
+    <Card className="grid grid-cols-[minmax(0,1.55fr)_minmax(230px,1fr)] overflow-hidden rounded-xl border-divider bg-content1">
+      <CardHeader className="col-start-2 row-start-1 p-4 pb-0">
         <div className="flex w-full items-start justify-between gap-3">
           <div className="min-w-0">
             <p className="text-[11px] font-medium uppercase tracking-wider text-default-400">视频详情</p>
@@ -58,7 +58,7 @@ export function VideoDetail() {
         </div>
       </CardHeader>
 
-      <CardBody className="p-4 pt-3">
+      <CardBody className="col-start-1 row-span-3 row-start-1 justify-center bg-black p-0">
         <div className="aspect-video w-full overflow-hidden rounded-xl bg-black">
           <video
             key={video.id}
