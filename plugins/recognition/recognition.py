@@ -23,9 +23,13 @@ from typing import Any
 import cv2
 import numpy as np
 
-# Windows 控制台默认 GBK 编码：必须强制 UTF-8
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+# Windows 控制台默认 GBK 编码：强制 UTF-8。
+# 必须用 reconfigure 而不是重新包装 TextIOWrapper——重包装会让前一个 wrapper 在 GC 时
+# 连带关闭共享的底层 buffer（main.py 与 recognition.py 各包装一次即双重包装），进程必崩。
+if isinstance(sys.stdout, io.TextIOWrapper):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if isinstance(sys.stderr, io.TextIOWrapper):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 PROTOCOL_VERSION = "1.0.0"
 SERVICE_NAME = "timepin-recognition"

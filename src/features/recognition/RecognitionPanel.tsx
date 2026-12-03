@@ -287,7 +287,7 @@ export function RecognitionPanel({
       setProgress(1);
       useUpdateStore.getState().endWork(workToken);
     }
-  }, [templateConfig, videoPath, addLog, onResultsChange, generatePreview]);
+  }, [templateConfig, videoPath, roi, addLog, onResultsChange, generatePreview]);
 
   const runOcr = useCallback(async () => {
     setRunning(true);
@@ -334,7 +334,7 @@ export function RecognitionPanel({
       setProgress(1);
       useUpdateStore.getState().endWork(workToken);
     }
-  }, [ocrConfig, videoPath, addLog, onResultsChange, generatePreview]);
+  }, [ocrConfig, videoPath, roi, addLog, onResultsChange, generatePreview]);
 
   const runDetect = useCallback(async () => {
     setRunning(true);
@@ -379,7 +379,7 @@ export function RecognitionPanel({
       setProgress(1);
       useUpdateStore.getState().endWork(workToken);
     }
-  }, [detectConfig, videoPath, addLog, onResultsChange, generatePreview]);
+  }, [detectConfig, videoPath, roi, addLog, onResultsChange, generatePreview]);
 
   const generatePreviewSequence = useCallback(
     async (timestamps: number[]) => {

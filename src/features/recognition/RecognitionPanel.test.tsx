@@ -145,4 +145,40 @@ describe('RecognitionPanel', () => {
     fireEvent.click(screen.getByRole('tab', { name: /预览调试/ }));
     await screen.findByText(/OCR 引擎不可用：识别服务缺少 paddleocr/);
   });
+
+  it('passes the ROI selected after mount (no stale closure)', async () => {
+    // 初始渲染无 ROI，框选后通过 rerender 传入——回归 react-hooks/exhaustive-deps
+    // stale closure：若 run* useCallback 缺 roi 依赖，此处会以全帧（roi undefined）发出请求。
+    const { rerender } = render(
+      <RecognitionPanel
+        videoId="video-1"
+        videoPath="C:/videos/sample.mp4"
+        videoDuration={120}
+        roi={null}
+        roiFrameTimestamp={null}
+      />,
+    );
+    await waitFor(() => expect(api.recognitionTemplateList).toHaveBeenCalled());
+
+    rerender(
+      <RecognitionPanel
+        videoId="video-1"
+        videoPath="C:/videos/sample.mp4"
+        videoDuration={120}
+        roi={roi}
+        roiFrameTimestamp={12.5}
+      />,
+    );
+
+    fireEvent.mouseDown(screen.getByRole('button', { name: '选择模板' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'logo' }));
+
+    const matchButton = await screen.findByRole('button', { name: /开始匹配/ });
+    await act(async () => {
+      fireEvent.click(matchButton);
+    });
+    expect(api.recognitionTemplateMatch).toHaveBeenCalledWith(
+      expect.objectContaining({ roi }),
+    );
+  });
 });

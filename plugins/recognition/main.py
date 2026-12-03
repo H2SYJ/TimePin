@@ -28,9 +28,13 @@ from typing import Any
 import cv2
 import numpy as np
 
-# Windows 控制台默认 GBK 编码：必须强制 UTF-8
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+# Windows 控制台默认 GBK 编码：强制 UTF-8。
+# 必须用 reconfigure 而不是重新包装 TextIOWrapper——重包装会让前一个 wrapper 在 GC 时
+# 连带关闭共享的底层 buffer（main.py 与 recognition.py 各包装一次即双重包装），进程必崩。
+if isinstance(sys.stdout, io.TextIOWrapper):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if isinstance(sys.stderr, io.TextIOWrapper):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # noqa: E402 —— 上面的 stdout/stderr 重包装必须先于 recognition 导入执行
 from recognition import (  # noqa: E402
@@ -65,14 +69,16 @@ _cancelled = False
 def _get_roi_manager() -> RoiManager:
     global _roi_manager
     if _roi_manager is None:
-        _roi_manager = RoiManager(os.path.join(os.path.dirname(__file__), "rois"))
+        roi_dir = os.environ.get("TIMEPIN_RECOGNITION_ROI_DIR") or os.path.join(os.path.dirname(__file__), "rois")
+        _roi_manager = RoiManager(roi_dir)
     return _roi_manager
 
 
 def _get_template_manager() -> TemplateManager:
     global _template_manager
     if _template_manager is None:
-        _template_manager = TemplateManager(os.path.join(os.path.dirname(__file__), "templates"))
+        tpl_dir = os.environ.get("TIMEPIN_RECOGNITION_TEMPLATE_DIR") or os.path.join(os.path.dirname(__file__), "templates")
+        _template_manager = TemplateManager(tpl_dir)
     return _template_manager
 
 
@@ -106,6 +112,22 @@ def respond(request_id: Any, result: Any = None, error: dict[str, Any] | None = 
 
 def notify(method: str, params: dict[str, Any]) -> None:
     _write({"jsonrpc": "2.0", "method": method, "params": params})
+
+
+def dispatch_call(request_id: Any, handler: Any, params: dict[str, Any]) -> None:
+    """调用业务 handler 并按 JSON-RPC 语义应答。
+
+    handler 返回的 {"error": "..."}（业务级可读错误，如缺依赖/模板不存在）
+    统一转成 JSON-RPC error 响应，避免被 Rust 侧当成成功结果反序列化。
+    """
+    try:
+        resp = handler(params)
+        if isinstance(resp, dict) and "error" in resp:
+            respond(request_id, error={"code": -32001, "message": str(resp["error"])})
+        else:
+            respond(request_id, resp)
+    except Exception as exc:
+        respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
 
 
 def progress(task_id: str, value: float, message: str | None = None) -> None:
@@ -487,60 +509,27 @@ def main() -> None:
         if method == "initialize":
             respond(request_id, handle_initialize())
         elif method == "recognize.template_match":
-            try:
-                respond(request_id, handle_template_match(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_template_match, params)
         elif method == "recognize.ocr":
-            try:
-                respond(request_id, handle_ocr(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_ocr, params)
         elif method == "recognize.detect":
-            try:
-                respond(request_id, handle_detect(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_detect, params)
         elif method == "recognize.preview":
-            try:
-                respond(request_id, handle_preview(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_preview, params)
         elif method == "recognize.roi.save":
-            try:
-                respond(request_id, handle_roi_save(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_roi_save, params)
         elif method == "recognize.roi.load":
-            try:
-                respond(request_id, handle_roi_load(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_roi_load, params)
         elif method == "recognize.roi.list":
-            try:
-                respond(request_id, handle_roi_list(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_roi_list, params)
         elif method == "recognize.template.save":
-            try:
-                respond(request_id, handle_template_save(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_template_save, params)
         elif method == "recognize.template.list":
-            try:
-                respond(request_id, handle_template_list(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_template_list, params)
         elif method == "recognize.template.delete":
-            try:
-                respond(request_id, handle_template_delete(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_template_delete, params)
         elif method == "recognize.configure":
-            try:
-                respond(request_id, handle_configure(params))
-            except Exception as exc:
-                respond(request_id, error={"code": -32000, "message": f"{type(exc).__name__}: {exc}"})
+            dispatch_call(request_id, handle_configure, params)
         elif method == "cancel":
             _cancelled = True
             respond(request_id, {"cancelled": True})
