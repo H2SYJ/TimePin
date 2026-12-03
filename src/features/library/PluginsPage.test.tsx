@@ -107,7 +107,10 @@ describe('插件管理本地/发现导航', () => {
     expect(screen.getByRole('tab', { name: '本地插件' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('tab', { name: '发现插件' })).toHaveAttribute('aria-selected', 'false');
     fireEvent.click(screen.getByRole('button', { name: '插件详情' }));
+    expect(screen.getByRole('heading', {name: '插件详情 · local-plugin', level: 1})).toBeVisible();
+    expect(screen.queryByRole('tab', {name:'本地插件'})).toBeNull();
     expect(screen.getByDisplayValue('默认名称')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', {name:'返回插件列表'}));
     expect(screen.getByRole('button', { name: '运行' })).toBeEnabled();
     expect(api.getGitHubSession).not.toHaveBeenCalled();
     expect(api.discoverGitHubPlugins).not.toHaveBeenCalled();
@@ -203,6 +206,8 @@ describe('插件管理本地/发现导航', () => {
     fireEvent.click(run);
     expect(await screen.findByText(/回看 1/)).toBeVisible();
     expect(api.runPlugin).toHaveBeenCalledWith(localPlugin.name,video,{label:'回看',threshold:0.5},expect.any(String));
+    fireEvent.keyDown(window, {key:'Escape'});
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(useMarksStore.getState().entries).toBe(before);
   });
 
@@ -212,11 +217,13 @@ describe('插件管理本地/发现导航', () => {
     fireEvent.click(screen.getByRole('button', { name: '插件详情' }));
     fireEvent.change(screen.getByDisplayValue('默认名称'), { target: { value: '精彩片段' } });
     fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '0.8' } });
+    fireEvent.click(screen.getByRole('button', {name:'返回插件列表'}));
     await openDiscovery();
     fireEvent.click(screen.getByRole('tab', { name: '本地插件' }));
     fireEvent.click(await screen.findByRole('button', { name: '插件详情' }));
     expect(await screen.findByDisplayValue('精彩片段')).toBeVisible();
     expect(screen.getByRole('spinbutton')).toHaveValue(0.8);
+    fireEvent.click(screen.getByRole('button', {name:'返回插件列表'}));
     fireEvent.click(screen.getByRole('button', { name: '运行' }));
     await waitFor(() => expect(api.runPlugin).toHaveBeenCalledWith(
       localPlugin.name, video, { label: '精彩片段', threshold: 0.8 },

@@ -23,6 +23,17 @@ export function PluginPreview({ video }: { video: VideoInfo }) {
     }).catch(e => { if (active) setError(String(e)); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!busy) setOpen(false);
+    };
+    window.addEventListener('keydown', escape, true);
+    return () => window.removeEventListener('keydown', escape, true);
+  }, [busy, open]);
   const run = async () => {
     const plugin = plugins.find(p => p.name === name && p.status === 'ready');
     if (!plugin || busy) return;

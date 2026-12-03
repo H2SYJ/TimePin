@@ -30,7 +30,7 @@
 .studio h1 { font-size: clamp(1.9rem, 3vw, 2.75rem); letter-spacing: -.05em; }
 .studio button, .studio select { min-height: 44px; min-width: 44px; }
 .studio :focus-visible { outline: 3px solid hsl(var(--ring)); outline-offset: 2px; }
-.studio video[aria-label$="标注播放器"]::-webkit-media-controls-timeline { display: none; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }

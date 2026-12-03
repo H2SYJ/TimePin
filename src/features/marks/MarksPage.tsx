@@ -19,6 +19,8 @@ function MarksWorkspace({ video }: { video: VideoInfo }) {
   const [pendingStart, setPendingStart] = useState<number | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(false);
   const [metadataReady, setMetadataReady] = useState(false);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState('');
@@ -130,7 +132,7 @@ function MarksWorkspace({ video }: { video: VideoInfo }) {
       <div className="grid min-w-0 gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(300px,360px)]">
         <section aria-label="视频与时间轴" className="min-w-0 space-y-4">
           <Card className="overflow-hidden rounded-2xl border-divider bg-default-50/50 p-3">
-            <video ref={player} controls preload="metadata" src={fileSrc(video.path)} aria-label={`${video.name} 标注播放器`}
+            <video ref={player} muted={muted} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)} preload="metadata" src={fileSrc(video.path)} aria-label={`${video.name} 标注播放器`}
               className="aspect-video max-h-[55vh] w-full rounded-xl bg-default-100"
               onLoadedMetadata={() => { syncMetadata(); setMetadataReady(true); }} onDurationChange={syncMetadata}
               onTimeUpdate={() => {
@@ -144,6 +146,15 @@ function MarksWorkspace({ video }: { video: VideoInfo }) {
               onError={() => { setPlaybackError('无法播放视频。请检查文件是否可访问，以及当前系统是否支持其编码。'); cancelInterval(); }}>
               您的运行环境不支持视频播放。
             </video>
+            <div className="mt-2 flex gap-2">
+              <Button isDisabled={!canSeek} onPress={() => {
+                const media = player.current;
+                if (!media) return;
+                if (media.paused) void media.play().catch(error => setFeedback(String(error)));
+                else media.pause();
+              }}>{playing ? '暂停' : '播放'}</Button>
+              <Button variant="ghost" onPress={() => setMuted(!muted)}>{muted ? '取消静音' : '静音'}</Button>
+            </div>
           </Card>
           {playbackError ? (
             <div role="alert" className="flex flex-wrap items-center gap-3 rounded-xl border border-danger/30 bg-danger/10 p-4">
