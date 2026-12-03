@@ -145,12 +145,12 @@ def main() -> int:
         matches = resp.get("result", {}).get("matches", [])
         check("template_match 找到匹配", len(matches) > 0, f"{len(matches)} matches " + json.dumps(resp)[:160])
 
-        # 3c. 坐标值断言（评审复验标准 1）：t=0 时方块在像素 (20,100) 40x40，
-        # 即归一化 x=20/320=0.0625, y=100/240≈0.4167, w/h=40/320=0.125, 40/240≈0.1667
+        # 3c. 坐标值断言（评审复验标准 1）：模板为 ROI 裁剪图（x0.05,y0.4,15%x20%），
+        # 期望 rect 即该 ROI 归一化坐标
         t0 = [m for m in matches if abs(m.get("timestamp", -1)) < 0.05]
         if t0:
             r = t0[0]["rect"]
-            expected = {"x": 0.0625, "y": 100 / 240, "width": 0.125, "height": 40 / 240}
+            expected = roi  # 模板与 ROI 同区域
             diff = max(abs(r["x"] - expected["x"]), abs(r["y"] - expected["y"]),
                        abs(r["width"] - expected["width"]), abs(r["height"] - expected["height"]))
             check("全帧匹配坐标正确（误差<0.01）", diff < 0.01,
@@ -200,6 +200,20 @@ def main() -> int:
         outside_matches = resp.get("result", {}).get("matches", [])
         check("ROI 外目标不出现", len(outside_matches) == 0,
               f"{len(outside_matches)} unexpected matches")
+
+        # 3f. 纯色/低方差模板被拒绝：取画面左上无方块的纯色区域
+        resp = call(
+            "recognize.template.save",
+            {"taskId": "smoke", "name": "smoke-solid", "videoPath": video_path, "timestamp": 0.0,
+             "roi": {"x": 0.0, "y": 0.0, "width": 0.06, "height": 0.08}},
+        )
+        check("纯色模板保存仍成功（文件可写）", "result" in resp, json.dumps(resp)[:160])
+        resp = call(
+            "recognize.template_match",
+            {"taskId": "smoke", "videoPath": video_path, "templateName": "smoke-solid", "frameTimestamps": [0.0]},
+        )
+        check("纯色模板被方差校验拒绝", "error" in resp and ("方差" in resp["error"]["message"] or "纯色" in resp["error"]["message"]),
+              json.dumps(resp, ensure_ascii=False)[:200])
 
         # 3b. 不存在的模板应返回 JSON-RPC error（不是静默空结果）
         resp = call(

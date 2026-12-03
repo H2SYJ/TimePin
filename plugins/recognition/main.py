@@ -176,7 +176,7 @@ def handle_template_match(params: dict[str, Any]) -> dict[str, Any]:
         return {"error": "templateName 不能为空"}
 
     if not _ensure_template_loaded(template_name):
-        return {"error": f"模板不存在或图片加载失败: {template_name}"
+        return {"error": f"模板不存在、图片无法读取，或为纯色/低方差图片（无法用于匹配）: {template_name}"
                 "（可通过「保存模板」从视频帧裁剪创建）"}
 
     roi = Rect(**roi_data) if roi_data else None

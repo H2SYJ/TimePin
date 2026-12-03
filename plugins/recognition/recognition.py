@@ -128,11 +128,6 @@ class TemplateMatcher(Recognizer):
             self.templates[name] = img
             self.template_masks[name] = None
 
-        if mask_path:
-            mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-            if mask is not None:
-                self.template_masks[name] = mask
-
         # TM_CCOEFF_NORMED 对零方差（纯色/缺乏特征）模板在所有位置返回 1.0，
         # 会产生海量误报——加载阶段直接拒绝（以灰度方差判断）。
         gray_src = self.templates[name]
@@ -142,6 +137,11 @@ class TemplateMatcher(Recognizer):
             del self.templates[name]
             self.template_masks.pop(name, None)
             return False
+
+        if mask_path:
+            mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+            if mask is not None:
+                self.template_masks[name] = mask
 
         return True
 
