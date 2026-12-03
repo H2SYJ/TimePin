@@ -139,8 +139,6 @@ TimePin 的目标是成为**打标规则可插拔、识别结果跨软件可见�
 - 项目 README、架构说明、插件开发指南。
 
 ---
-
-<<<<<<< HEAD
 ## 13. 环境准备与首次安装
 
 ### 13.1 前置依赖检查
@@ -168,6 +166,10 @@ git checkout beta          # 日常开发基于 beta；main 用于发布
 
 # 3. 安装前端依赖（首次约 2-5 分钟）
 pnpm install
+
+# 首次构建前（包括直接执行 cargo build/test）：准备真实的内嵌解释器。
+# 使用构建机 Python 3.11.5+；它仅负责下载和校验，不会被复制到应用中。
+python -I scripts/prepare_runtime.py
 
 # 4. （可选）验证 Rust 工具链
 cd src-tauri
@@ -208,6 +210,7 @@ pnpm tauri build                     # 生成 release 安装包
 | `cargo build` 失败 | `cargo clean && cargo build` | 清理缓存后重试；检查 Rust 版本 |
 | `timepin.exe` 启动白屏 | `pnpm dev` 后 F12 查看 Console | 检查 Vite 是否正常运行在 5173 端口 |
 | Tauri 图标缺失 | `ls src-tauri/icons/` | 运行 `pnpm tauri icon` 自动生成 |
+| NSIS 打包 `File: failed opening file` | `python -I scripts/check_build_paths.py` | NSIS 不感知长路径，检出根过深导致被打包文件路径 ≈260 字符失败；改用 `C:\tp` 等短根目录，详见 [发布流程](docs/releasing.md) |
 | 端口 5173 被占用 | `netstat -ano \| findstr 5173` | 结束占用进程或修改 `vite.config.ts` 端口 |
 
 ### 13.5 开发环境推荐配置
@@ -246,6 +249,8 @@ pnpm tauri build                     # 生成 release 安装包
 | **前端热重载开发** | `pnpm dev` | ~3 秒 | ✅ 毫秒级 (React Fast Refresh) | 纯 UI 调整、组件开发、样式调试、页面布局 |
 | **Tauri 开发模式** | `pnpm tauri dev` | ~30-60 秒 | 前端 ✅ / Rust 需重编译 | 全栈联调、IPC 测试、插件系统调试、原生 API 验证 |
 | **Debug 可执行文件** | `src-tauri/target/debug/timepin.exe` | ~1 秒 | ❌ 无 | 快速验证构建产物、演示、集成测试、Rust 逻辑验证 |
+
+> ⚠️ **Windows 打包注意**：NSIS 不感知长路径。请在短根目录（如 `C:\tp`）检出构建；打包前可运行 `python -I scripts/check_build_paths.py` 验证路径预算，详见[发布流程](docs/releasing.md)。
 
 ### 14.2 推荐日常开发流程
 
@@ -326,7 +331,7 @@ kill -9 <PID>
 
 ---
 
-> 💡 **核心原则**：90% 的 UI 开发只需 `pnpm dev` + 浏览器，保存即刷新，毫秒级反馈。  
+> 💡 **核心原则**：90% 的 UI 开发只需 `pnpm dev` + 浏览器，保存即刷新，毫秒级反馈。
 > 只有涉及 **Rust 侧逻辑（IPC、文件操作、插件管理、FFmpeg 调用）** 时才需要 `cargo build` + 运行 `timepin.exe`。
 
 ### 全局快捷键

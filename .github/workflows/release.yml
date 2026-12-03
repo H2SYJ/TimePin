@@ -29,6 +29,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # The cryptographic contract test must actually run here; without a
+      # verifier installed it silently skips and the format regressions hide.
+      - name: Install minisign verifier for the contract tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
       - name: Release contract tests
         run: python -I scripts/test_release.py
       - name: Check main, versions and signing configuration before any build
@@ -90,6 +96,10 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+      - name: Prepare and verify native plugin Python runtime
+        run: python -I scripts/prepare_runtime.py
+      - name: Frontend lint
+        run: pnpm lint
       - name: Frontend tests
         run: pnpm test
       - name: Rust tests
@@ -103,12 +113,20 @@ jobs:
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: python -I scripts/release.py check --release --override .release-updater.json
+      # NSIS cannot open bundled paths >= 260 chars; fail fast on deep roots
+      # before the long compile instead of dying inside makensis.
+      - name: Check bundled path budget (Windows)
+        if: runner.os == 'Windows'
+        run: python -I scripts/check_build_paths.py --target ${{ matrix.target }}
       # No tauri-action releaseId/tagName: parallel jobs must never mutate a release/latest.json.
       - name: Build signed Tauri installers and updater artifacts
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm tauri build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config .release-updater.json
+      - name: Verify Windows runtime copied alongside the built executable
+        if: runner.os == 'Windows'
+        run: python -I scripts/prepare_runtime.py --verify src-tauri/target/${{ matrix.target }}/release/runtime/python
       - name: Stage exact expected bundles and signatures
         run: python -I scripts/release.py stage --bundle src-tauri/target/${{ matrix.target }}/release/bundle --platform ${{ matrix.platform }} --output .release-stage
       - uses: actions/upload-artifact@v4
