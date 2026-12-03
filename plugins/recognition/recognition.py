@@ -17,16 +17,19 @@ import io
 import json
 import os
 import sys
-import uuid
-from dataclasses import dataclass, asdict
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import asdict, dataclass
+from typing import Any
 
 import cv2
 import numpy as np
 
-# Windows 控制台默认 GBK 编码：必须强制 UTF-8
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+# Windows 控制台默认 GBK 编码：强制 UTF-8。
+# 必须用 reconfigure 而不是重新包装 TextIOWrapper——重包装会让前一个 wrapper 在 GC 时
+# 连带关闭共享的底层 buffer（main.py 与 recognition.py 各包装一次即双重包装），进程必崩。
+if isinstance(sys.stdout, io.TextIOWrapper):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if isinstance(sys.stderr, io.TextIOWrapper):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 PROTOCOL_VERSION = "1.0.0"
 SERVICE_NAME = "timepin-recognition"
@@ -42,7 +45,7 @@ class Rect:
     width: float
     height: float
 
-    def to_pixels(self, img_w: int, img_h: int) -> Tuple[int, int, int, int]:
+    def to_pixels(self, img_w: int, img_h: int) -> tuple[int, int, int, int]:
         return (
             int(self.x * img_w),
             int(self.y * img_h),
@@ -51,7 +54,7 @@ class Rect:
         )
 
     @classmethod
-    def from_pixels(cls, x: int, y: int, w: int, h: int, img_w: int, img_h: int) -> "Rect":
+    def from_pixels(cls, x: int, y: int, w: int, h: int, img_w: int, img_h: int) -> Rect:
         return cls(x / img_w, y / img_h, w / img_w, h / img_h)
 
 
@@ -87,7 +90,7 @@ class PreviewFrame:
     frame_index: int
     timestamp: float
     image_base64: str  # JPEG base64
-    overlays: List[Dict[str, Any]]  # 叠加层：rects, texts, points
+    overlays: list[dict[str, Any]]  # 叠加层：rects, texts, points
 
 
 # ==================== 识别器基类 ====================
@@ -95,7 +98,7 @@ class PreviewFrame:
 class Recognizer:
     """识别器基类"""
 
-    def initialize(self, config: Dict[str, Any]) -> None:
+    def initialize(self, config: dict[str, Any]) -> None:
         pass
 
     def shutdown(self) -> None:
@@ -108,10 +111,10 @@ class TemplateMatcher(Recognizer):
     """多尺度模板匹配器"""
 
     def __init__(self):
-        self.templates: Dict[str, np.ndarray] = {}
-        self.template_masks: Dict[str, np.ndarray] = {}
+        self.templates: dict[str, np.ndarray] = {}
+        self.template_masks: dict[str, np.ndarray] = {}
 
-    def load_template(self, name: str, image_path: str, mask_path: Optional[str] = None) -> bool:
+    def load_template(self, name: str, image_path: str, mask_path: str | None = None) -> bool:
         """加载模板图片（支持透明通道作为掩码）"""
         img = cv2.imread(image_path, cv2.IMREAD_UNCHANGED)
         if img is None:
@@ -125,6 +128,16 @@ class TemplateMatcher(Recognizer):
             self.templates[name] = img
             self.template_masks[name] = None
 
+        # TM_CCOEFF_NORMED 对零方差（纯色/缺乏特征）模板在所有位置返回 1.0，
+        # 会产生海量误报——加载阶段直接拒绝（以灰度方差判断）。
+        gray_src = self.templates[name]
+        if gray_src.ndim == 3:
+            gray_src = cv2.cvtColor(gray_src, cv2.COLOR_BGR2GRAY)
+        if float(np.std(gray_src)) < 1.0:
+            del self.templates[name]
+            self.template_masks.pop(name, None)
+            return False
+
         if mask_path:
             mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
             if mask is not None:
@@ -137,9 +150,9 @@ class TemplateMatcher(Recognizer):
         frame: np.ndarray,
         template_name: str,
         threshold: float = 0.8,
-        scales: Optional[List[float]] = None,
-        roi: Optional[Rect] = None,
-    ) -> List[TemplateMatchResult]:
+        scales: list[float] | None = None,
+        roi: Rect | None = None,
+    ) -> list[TemplateMatchResult]:
         """在帧中查找模板"""
         if template_name not in self.templates:
             return []
@@ -147,20 +160,21 @@ class TemplateMatcher(Recognizer):
         template = self.templates[template_name]
         mask = self.template_masks.get(template_name)
 
-        # ROI 裁剪
+        # 归一化契约：返回的 rect 一律以原始帧宽高为分母（前端按整帧叠加预览框），
+        # ROI 裁剪只缩小搜索范围，不改变坐标系。
+        frame_h, frame_w = frame.shape[:2]
         search_frame = frame
         roi_offset = (0, 0)
         if roi:
-            h, w = frame.shape[:2]
-            x, y, rw, rh = roi.to_pixels(w, h)
+            x, y, rw, rh = roi.to_pixels(frame_w, frame_h)
             x, y = max(0, x), max(0, y)
-            rw, rh = min(w - x, rw), min(h - y, rh)
+            rw, rh = min(frame_w - x, rw), min(frame_h - y, rh)
             if rw <= 0 or rh <= 0:
                 return []
             search_frame = frame[y:y+rh, x:x+rw]
             roi_offset = (x, y)
 
-        h, w = search_frame.shape[:2]
+        search_h, search_w = search_frame.shape[:2]
         th, tw = template.shape[:2]
 
         if scales is None:
@@ -172,7 +186,7 @@ class TemplateMatcher(Recognizer):
             if scale <= 0:
                 continue
             sw, sh = int(tw * scale), int(th * scale)
-            if sw >= w or sh >= h:
+            if sw >= search_w or sh >= search_h:
                 continue
 
             scaled_template = cv2.resize(template, (sw, sh), interpolation=cv2.INTER_AREA)
@@ -186,10 +200,10 @@ class TemplateMatcher(Recognizer):
 
             # 阈值筛选
             locations = np.where(result >= threshold)
-            for pt_y, pt_x in zip(*locations):
+            for pt_y, pt_x in zip(*locations, strict=True):
                 confidence = float(result[pt_y, pt_x])
                 rect = Rect.from_pixels(
-                    pt_x + roi_offset[0], pt_y + roi_offset[1], sw, sh, w, h
+                    pt_x + roi_offset[0], pt_y + roi_offset[1], sw, sh, frame_w, frame_h
                 )
                 results.append(TemplateMatchResult(
                     rect=rect,
@@ -201,7 +215,7 @@ class TemplateMatcher(Recognizer):
         # 非极大值抑制（简单去重）
         return self._nms(results, iou_threshold=0.3)
 
-    def _nms(self, results: List[TemplateMatchResult], iou_threshold: float) -> List[TemplateMatchResult]:
+    def _nms(self, results: list[TemplateMatchResult], iou_threshold: float) -> list[TemplateMatchResult]:
         if not results:
             return []
 
@@ -247,7 +261,7 @@ class OcrEngine(Recognizer):
         self.engine = None
         self.engine_type = "none"
 
-    def initialize(self, config: Dict[str, Any]) -> None:
+    def initialize(self, config: dict[str, Any]) -> None:
         # 尝试 PaddleOCR
         try:
             from paddleocr import PaddleOCR
@@ -277,19 +291,24 @@ class OcrEngine(Recognizer):
     def recognize(
         self,
         frame: np.ndarray,
-        roi: Optional[Rect] = None,
-        lang: Optional[str] = None,
-    ) -> List[OcrResult]:
+        roi: Rect | None = None,
+        lang: str | None = None,
+    ) -> list[OcrResult]:
         if self.engine is None:
-            return []
+            raise RuntimeError(
+                "OCR 引擎不可用：识别服务缺少 paddleocr / pytesseract 依赖。"
+                "请在识别服务 Python 环境中安装 paddleocr（推荐，中文效果好），"
+                "或 pytesseract（另需安装 Tesseract OCR 程序并加入 PATH）后重试。"
+            )
 
+        # 归一化契约：rect 一律以原始帧宽高为分母，裁剪只限定搜索范围。
+        frame_h, frame_w = frame.shape[:2]
         search_frame = frame
         roi_offset = (0, 0)
         if roi:
-            h, w = frame.shape[:2]
-            x, y, rw, rh = roi.to_pixels(w, h)
+            x, y, rw, rh = roi.to_pixels(frame_w, frame_h)
             x, y = max(0, x), max(0, y)
-            rw, rh = min(w - x, rw), min(h - y, rh)
+            rw, rh = min(frame_w - x, rw), min(frame_h - y, rh)
             if rw <= 0 or rh <= 0:
                 return []
             search_frame = frame[y:y+rh, x:x+rw]
@@ -313,7 +332,7 @@ class OcrEngine(Recognizer):
 
                     rect = Rect.from_pixels(
                         rx + roi_offset[0], ry + roi_offset[1], rw, rh,
-                        search_frame.shape[1], search_frame.shape[0]
+                        frame_w, frame_h
                     )
                     results.append(OcrResult(rect=rect, text=text, confidence=confidence))
 
@@ -329,10 +348,10 @@ class OcrEngine(Recognizer):
                 if not text:
                     continue
                 conf = float(data["conf"][i]) / 100.0
-                x, y, w, h = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
+                x, y, bw, bh = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
                 rect = Rect.from_pixels(
-                    x + roi_offset[0], y + roi_offset[1], w, h,
-                    search_frame.shape[1], search_frame.shape[0]
+                    x + roi_offset[0], y + roi_offset[1], bw, bh,
+                    frame_w, frame_h
                 )
                 results.append(OcrResult(rect=rect, text=text, confidence=conf))
 
@@ -348,12 +367,12 @@ class ObjectDetector(Recognizer):
         self.session = None
         self.input_name = None
         self.output_names = None
-        self.class_names: List[str] = []
+        self.class_names: list[str] = []
         self.input_size = (640, 640)
         self.conf_threshold = 0.25
         self.iou_threshold = 0.45
 
-    def initialize(self, config: Dict[str, Any]) -> None:
+    def initialize(self, config: dict[str, Any]) -> None:
         model_path = config.get("model_path")
         if not model_path or not os.path.exists(model_path):
             return
@@ -377,18 +396,18 @@ class ObjectDetector(Recognizer):
     def detect(
         self,
         frame: np.ndarray,
-        roi: Optional[Rect] = None,
-    ) -> List[DetectionResult]:
+        roi: Rect | None = None,
+    ) -> list[DetectionResult]:
         if self.session is None:
             return []
 
+        frame_h, frame_w = frame.shape[:2]
         search_frame = frame
         roi_offset = (0, 0)
         if roi:
-            h, w = frame.shape[:2]
-            x, y, rw, rh = roi.to_pixels(w, h)
+            x, y, rw, rh = roi.to_pixels(frame_w, frame_h)
             x, y = max(0, x), max(0, y)
-            rw, rh = min(w - x, rw), min(h - y, rh)
+            rw, rh = min(frame_w - x, rw), min(frame_h - y, rh)
             if rw <= 0 or rh <= 0:
                 return []
             search_frame = frame[y:y+rh, x:x+rw]
@@ -406,16 +425,20 @@ class ObjectDetector(Recognizer):
         predictions = outputs[0]  # 假设输出格式为 (1, N, 85) 或类似
 
         # 后处理（简化版，针对 YOLOv5/v8 格式）
-        results = self._postprocess(predictions, search_frame.shape[1], search_frame.shape[0], roi_offset)
+        # crop 尺寸用于输入分辨率缩放换算；归一化分母为原始帧宽高
+        crop_h, crop_w = search_frame.shape[:2]
+        results = self._postprocess(predictions, crop_w, crop_h, roi_offset, frame_w, frame_h)
         return results
 
     def _postprocess(
         self,
         predictions: np.ndarray,
+        crop_w: int,
+        crop_h: int,
+        roi_offset: tuple[int, int],
         orig_w: int,
         orig_h: int,
-        roi_offset: Tuple[int, int],
-    ) -> List[DetectionResult]:
+    ) -> list[DetectionResult]:
         results = []
 
         # 兼容多种输出格式
@@ -447,10 +470,11 @@ class ObjectDetector(Recognizer):
             if confidence < self.conf_threshold:
                 continue
 
-            # 转换为原图坐标
-            scale_x = orig_w / self.input_size[1]
-            scale_y = orig_h / self.input_size[0]
+            # 输入分辨率 -> 裁剪图像素坐标
+            scale_x = crop_w / self.input_size[1]
+            scale_y = crop_h / self.input_size[0]
 
+            # 加 ROI 偏移平移到全帧像素系，再以原始帧宽高归一化
             x1 = (cx - w / 2) * scale_x + roi_offset[0]
             y1 = (cy - h / 2) * scale_y + roi_offset[1]
             x2 = (cx + w / 2) * scale_x + roi_offset[0]
@@ -476,7 +500,7 @@ class ObjectDetector(Recognizer):
         # NMS
         return self._nms(results)
 
-    def _nms(self, results: List[DetectionResult], iou_threshold: Optional[float] = None) -> List[DetectionResult]:
+    def _nms(self, results: list[DetectionResult], iou_threshold: float | None = None) -> list[DetectionResult]:
         if not results:
             return []
 
@@ -513,6 +537,73 @@ class ObjectDetector(Recognizer):
         return inter / (area_a + area_b - inter)
 
 
+# ==================== 模板管理 ====================
+
+class TemplateManager:
+    """模板图片管理：从视频帧裁剪保存、扫描列表、删除。
+
+    模板存放在独立目录（templates/），文件名即模板名（PNG）。
+    TemplateMatcher 运行前按需从此目录加载/重载图片。
+    """
+
+    def __init__(self, storage_dir: str):
+        self.storage_dir = storage_dir
+        os.makedirs(storage_dir, exist_ok=True)
+
+    @staticmethod
+    def _sanitize(name: str) -> str:
+        """模板名转安全文件名：拒绝路径分隔与空白名。"""
+        clean = name.strip()
+        if not clean or clean in (".", ".."):
+            raise ValueError("模板名不能为空")
+        if any(sep in clean for sep in ("/", "\\")) or os.path.sep in clean:
+            raise ValueError(f"模板名包含非法字符: {name}")
+        return clean
+
+    def path_for(self, name: str) -> str:
+        return os.path.join(self.storage_dir, f"{self._sanitize(name)}.png")
+
+    def save_from_frame(
+        self,
+        name: str,
+        video_path: str,
+        timestamp: float,
+        roi: Rect,
+    ) -> str:
+        """从视频指定时刻的 ROI 区域裁剪一帧，存为模板 PNG。"""
+        if not os.path.exists(video_path):
+            raise ValueError(f"视频文件不存在: {video_path}")
+
+        frame = extract_frame(video_path, timestamp)
+        if frame is None:
+            raise ValueError(f"无法提取视频帧: {timestamp}s")
+
+        h, w = frame.shape[:2]
+        x, y, rw, rh = roi.to_pixels(w, h)
+        x, y = max(0, x), max(0, y)
+        rw, rh = min(w - x, rw), min(h - y, rh)
+        if rw <= 0 or rh <= 0:
+            raise ValueError("ROI 区域超出画面范围，无法裁剪")
+
+        crop = frame[y:y + rh, x:x + rw]
+        path = self.path_for(name)
+        if not cv2.imwrite(path, crop):
+            raise OSError(f"模板图片写入失败: {path}")
+        return path
+
+    def list_templates(self) -> list[str]:
+        return sorted(
+            f[:-4] for f in os.listdir(self.storage_dir) if f.lower().endswith(".png")
+        )
+
+    def delete_template(self, name: str) -> bool:
+        path = self.path_for(name)
+        if os.path.exists(path):
+            os.remove(path)
+            return True
+        return False
+
+
 # ==================== ROI 管理 ====================
 
 class RoiManager:
@@ -522,7 +613,7 @@ class RoiManager:
         self.storage_dir = storage_dir
         os.makedirs(storage_dir, exist_ok=True)
 
-    def save_roi(self, name: str, roi: Rect, metadata: Optional[Dict] = None) -> str:
+    def save_roi(self, name: str, roi: Rect, metadata: dict | None = None) -> str:
         path = os.path.join(self.storage_dir, f"{name}.json")
         data = {
             "name": name,
@@ -533,21 +624,21 @@ class RoiManager:
             json.dump(data, f, ensure_ascii=False, indent=2)
         return path
 
-    def load_roi(self, name: str) -> Optional[Rect]:
+    def load_roi(self, name: str) -> Rect | None:
         path = os.path.join(self.storage_dir, f"{name}.json")
         if not os.path.exists(path):
             return None
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
         return Rect(**data["rect"])
 
-    def list_rois(self) -> List[str]:
+    def list_rois(self) -> list[str]:
         return [f[:-5] for f in os.listdir(self.storage_dir) if f.endswith(".json")]
 
 
 # ==================== 视频帧提取 ====================
 
-def extract_frame(video_path: str, timestamp: float) -> Optional[np.ndarray]:
+def extract_frame(video_path: str, timestamp: float) -> np.ndarray | None:
     """从视频指定时间戳提取帧"""
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -564,7 +655,7 @@ def extract_frame(video_path: str, timestamp: float) -> Optional[np.ndarray]:
     return frame
 
 
-def extract_frames_range(video_path: str, start: float, end: float, max_frames: int = 100) -> List[Tuple[float, np.ndarray]]:
+def extract_frames_range(video_path: str, start: float, end: float, max_frames: int = 100) -> list[tuple[float, np.ndarray]]:
     """提取时间范围内的帧（均匀采样）"""
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -606,10 +697,10 @@ def encode_image_base64(image: np.ndarray, quality: int = 80) -> str:
 
 def draw_overlays(
     image: np.ndarray,
-    template_matches: List[TemplateMatchResult] = None,
-    ocr_results: List[OcrResult] = None,
-    detections: List[DetectionResult] = None,
-    rois: List[Rect] = None,
+    template_matches: list[TemplateMatchResult] = None,
+    ocr_results: list[OcrResult] = None,
+    detections: list[DetectionResult] = None,
+    rois: list[Rect] = None,
 ) -> np.ndarray:
     """在图像上绘制识别结果叠加层"""
     vis = image.copy()

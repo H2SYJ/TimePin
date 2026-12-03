@@ -9,6 +9,7 @@ import { TitleBar } from '@/components/TitleBar';
 
 const LibraryPage = lazy(() => import('@/features/library/LibraryPage').then(({ LibraryPage }) => ({ default: LibraryPage })));
 const MarksPage = lazy(() => import('@/features/marks/MarksPage').then(({ MarksPage }) => ({ default: MarksPage })));
+const RecognitionPage = lazy(() => import('@/features/recognition/RecognitionPage').then(({ RecognitionPage }) => ({ default: RecognitionPage })));
 const PluginsPage = lazy(() => import('@/features/library/PluginsPage').then(({ PluginsPage }) => ({ default: PluginsPage })));
 const SettingsPage = lazy(() => import('@/features/settings/SettingsPage').then(({ SettingsPage }) => ({ default: SettingsPage })));
 
@@ -93,6 +94,8 @@ export default function App() {
             <LibraryPage />
           ) : page === 'marks' ? (
             <MarksPage />
+          ) : page === 'recognition' ? (
+            <RecognitionPage />
           ) : page === 'plugins' ? (
             <PluginsPage />
           ) : (

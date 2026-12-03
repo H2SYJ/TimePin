@@ -11,7 +11,8 @@
     "opencv-python>=4.8.0",
     "numpy>=1.24.0",
     "onnxruntime>=1.16.0",
-    "Pillow>=10.0.0"
+    "Pillow>=10.0.0",
+    "pytesseract>=0.3.10"
   ],
   "capabilities": ["videoFrames", "fileWrite", "gpu", "network"],
   "parametersSchema": {

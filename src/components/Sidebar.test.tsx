@@ -29,6 +29,7 @@ describe('Sidebar', () => {
     expect(screen.getByRole('button', { name: '素材库' })).toHaveAttribute('aria-current', 'page');
     for (const [label, page] of [
       ['时间轴', 'marks'],
+      ['识别', 'recognition'],
       ['插件管理', 'plugins'],
       ['设置', 'settings'],
       ['素材库', 'library'],

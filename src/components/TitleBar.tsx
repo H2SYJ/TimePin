@@ -3,7 +3,7 @@ import { Minus, Square, X } from 'lucide-react';
 import { isTauri } from '@/lib/ipc';
 import { useAppStore } from '@/stores/app';
 
-const names = { library: '素材库', marks: '时间轴', plugins: '插件管理', settings: '设置' };
+const names = { library: '素材库', marks: '时间轴', recognition: '识别', plugins: '插件管理', settings: '设置' };
 export function TitleBar() {
   const page = useAppStore(s => s.page);
   const video = useAppStore(s => s.videos.find(v => v.id === s.selectedVideoId) ?? s.videos[0]);

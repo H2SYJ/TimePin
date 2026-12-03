@@ -1,4 +1,4 @@
-export type ShortcutAction = 'import' | 'openSettings' | 'library' | 'plugins';
+export type ShortcutAction = 'import' | 'openSettings' | 'library' | 'plugins' | 'recognition';
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -22,5 +22,6 @@ export function getShortcutAction(event: KeyboardEvent): ShortcutAction | null {
   if (event.key === '1') return 'library';
   if (event.key === '2') return 'plugins';
   if (event.key === '3') return 'openSettings';
+  if (event.key === '4') return 'recognition';
   return null;
 }

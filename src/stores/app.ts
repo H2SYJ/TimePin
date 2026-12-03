@@ -4,7 +4,7 @@ import { api } from '@/lib/ipc';
 import { useUpdateStore } from '@/stores/updater';
 import type { Settings, Theme, VideoInfo } from '@/types';
 
-type Page = 'library' | 'marks' | 'plugins' | 'settings';
+type Page = 'library' | 'marks' | 'recognition' | 'plugins' | 'settings';
 
 const defaultSettings: Settings = {
   importDirectory: null,
