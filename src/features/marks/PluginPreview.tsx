@@ -34,6 +34,9 @@ export function PluginPreview({ video }: { video: VideoInfo }) {
     <Modal isOpen={open} onClose={() => { if (!busy) setOpen(false); }} hideCloseButton={busy} scrollBehavior="inside"><ModalContent>
       <ModalHeader>为当前视频运行插件</ModalHeader><ModalBody><strong>{video.name}</strong><p>使用已保存的插件参数。结果仅供预览，不会写入时间轴。</p>
       {loading ? <p role="status">正在读取插件…</p> : <label>选择插件<select className="block w-full rounded border bg-background p-2" value={name} disabled={busy} onChange={e => { setName(e.target.value); setResult(null); setError(''); }}><option value="" disabled>没有就绪插件或尚未选择</option>{plugins.map(p => <option key={p.name} disabled={p.status !== 'ready'} value={p.name}>{p.name}</option>)}</select></label>}
-      {error && <p role="alert">{error}</p>}{result && <section aria-live="polite"><h3>预览结果 · {result.marks.length} 项</h3><ul>{result.marks.map((m,i) => <li key={i}>{formatTime(m.startTime)}{m.endTime != null && ' – '+formatTime(m.endTime)}　{m.label}</li>)}</ul></section>}
+      {error && <p role="alert">{error}</p>}{result && <section aria-live="polite"><h3>预览结果 · {result.marks.length} 项</h3><ul>{result.marks.map((m,i) => <li key={i}>{formatTime(m.startTime)}{m.endTime != null && ' – '+formatTime(m.endTime)}　{m.label}</li>)}</ul>
+        {result.logs.length > 0 && <details><summary>运行日志（{result.logs.length}）</summary><pre className="whitespace-pre-wrap break-words">{result.logs.join('\n')}</pre></details>}
+        {result.evidencePaths.length > 0 && <details><summary>证据文件（{result.evidencePaths.length}）</summary><ul>{result.evidencePaths.map((path, i) => <li key={i} className="break-all">{path}</li>)}</ul></details>}
+      </section>}
       </ModalBody><ModalFooter><Button variant="ghost" isDisabled={busy} onPress={() => setOpen(false)}>关闭</Button><Button isDisabled={!name || loading || busy} onPress={() => void run()}>{busy ? '运行中…' : '运行插件'}</Button></ModalFooter></ModalContent></Modal></>;
 }
