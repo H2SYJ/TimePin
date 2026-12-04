@@ -28,7 +28,7 @@
 | `core/` | `settings.rs` `library.rs` `mp4.rs` `tools.rs` | 设置持久化、媒体库 CRUD、MP4 元数据降级解析、FFmpeg/FFprobe 路径解析 |
 | `core/github/` | `mod.rs` `manifest_cache.rs` | GitHub 共享会话、凭据与分桶限流；`plugins-cache.json` 中按身份隔离持久化 manifest（1 小时软过期 / 30 天硬过期 / ETag 重验证），启动清理；详见 [GitHub API 文档](github-api.md) |
 | `formats/` | `mod.rs` | `video.txt`（OGM）/ `video.csv`（PR 标记）/ `video.xml`（FCP7）生成器 + golden file 测试 |
-| `ffmpeg/` | `mod.rs` | `export_segments`：流复制 `-c copy` 导出片段 |
+| `ffmpeg/` | `mod.rs` | `export_segments`：spawn + `-progress pipe:1` 实时进度、取消 kill、`.part` 原子发布的批量导出 |
 | `plugins/` | `manifest.rs` `manager.rs` `protocol.rs` `runtime.rs` | 插件清单校验、进程生命周期管理、JSON-RPC 协议、Sidecar spawn/stdio 通信 |
 | `plugins/package.rs` | `package.rs` | 本地 `.tppkg` / `.zip` 包校验、安全有界解压、暂存与覆盖恢复；`commands/plugins.rs::import_plugin` 通过版本化 IPC 暴露 |
 | `commands/updater.rs` | `updater.rs` | `get_updater_config`：返回版本化的更新器配置状态（schemaVersion/configured），由 Rust 侧读取合并后的插件 pubkey |
@@ -37,7 +37,7 @@
 
 ### 已注册的 IPC 命令
 
-`get_settings` `save_settings` `import_video` `get_videos` `delete_video` `get_video_metadata` `generate_thumbnail` `generate_txt_chapters` `generate_csv_markers` `export_segments` `get_plugins` `reload_plugins` `run_plugin` `stop_plugin` `cancel_plugin_run`
+`get_settings` `save_settings` `import_video` `get_videos` `delete_video` `get_video_metadata` `generate_thumbnail` `generate_txt_chapters` `generate_csv_markers` `export_segments` `cancel_export` `check_export_overwrites` `get_plugins` `reload_plugins` `run_plugin` `stop_plugin` `cancel_plugin_run`
 
 ## 3. 前端结构
 
@@ -95,13 +95,22 @@ PluginsPage 选插件+视频 → invoke("run_plugin") → spawn_blocking →
 ### 4.3 导出
 
 ```
-MarksPage 勾选有效区间 → Tauri 选择输出目录 → invoke("export_segments") → spawn_blocking →
-  ffmpeg/mod.rs → 每段 Command::new(ffmpeg).args(-ss -t -c copy).output()
-→ 返回 Vec<PathBuf> → 工作台展示实际输出文件路径
+MarksPage 勾选有效区间 → Tauri 选择输出目录 → check_export_overwrites 预检同名 →
+  invoke("export_segments") → spawn_blocking → ffmpeg/mod.rs →
+  每段 spawn ffmpeg（-nostats -stats_period 0.1 -progress pipe:1，stderr 独立线程排空）→
+  stdout 行流解析 out_time_us → emit export://progress → 前端按 taskId 订阅渲染
+→ 返回 ExportBatchResult（逐段 outcomes）→ 工作台展示实际输出文件路径
 ```
 
 导出模式复用 `settings.defaultExportMode`。流复制走 `-ss/-t/-c copy` 单趟；帧精确模式整段重编码：`probe_source`（ffprobe 读取编码/音轨）→ `reencode_encoder` 保持源编码家族映射（h264→libx264、hevc→libx265、vp9→libvpx-vp9、av1→libaom-av1）→ 单趟 ffmpeg（输入侧 `-ss` 精确 seek、音视频同趟编码、x264/x265 闭 GOP、时间尺度 12800）。「首尾 GOP 重编码 + 中间流复制 concat 拼接」方案曾实现后放弃：concat demuxer 层时间轴不可保真（r_frame_rate 被拉偏、拼接点半帧 pts 压缩、hevc CFR 解码帧膨胀，行为随源内容变化），正确性优先整段重编码。
-前端显示导出中禁用态（`ExportProgressEvent` 尚未 emit），失败保留选择便于重试。
+
+进度协议（`export://progress`，payload 契约见 [export-progress.schema.json](schemas/export-progress.schema.json)）：
+
+- **单调性**：`overallProgress` 全程单调不减；100% 只出现在批次收尾事件。段内中间进度 cap 在 0.999，`completed` 递增后的段完成事件由批次层统一发布——run 层不上报 1.0，避免重复计数提前触达 100% 再回退。ffmpeg 的 `out_time` 在音画交织封装时本身会回退（音轨 mux 位置超前视频包），节流条件天然丢弃回退块。
+- **原子发布**：ffmpeg 只写 `{目标名}.part` 临时文件（`-f mp4` 显式指定 muxer，扩展名不参与格式猜测），成功后 `rename` 原子替换——已存在的同名成品在失败/取消时字节不变；失败/取消删除 `.part`，发布失败保留供手动救回。
+- **取消**：`cancel_export` 置位 `ExportCancel`，worker ≤100ms 轮询 kill 子进程并停止调度；被 kill 的段不计入 completed，收尾事件定格在取消前最后一次实际上报的总体进度。
+- **逐段独立**：单段失败记录 `outcomes[].error` 继续后续片段；批次返回 `ExportBatchResult{cancelled, outcomes}`，前端按 `segmentIndex` 对齐原 marks 数组重试失败子集（文件名按原下标生成，同名覆盖语义稳定）。
+
 选择/输出目录不新增持久化配置，详细行为与覆盖、部分失败限制见 [手动标注文档](manual-marks.md#从标注工作台导出片段)。
 
 ## 5. 插件生命周期
@@ -151,7 +160,7 @@ discovered → validated → started → ready → running → stopped | crashed
 - ❌ 拖拽导入（前端未接 Tauri drag event）
 - ❌ externalBin / PyInstaller 打包（Python 依赖用户 PATH）
 - ❌ 快捷键自定义（Settings 无 `shortcuts` 字段）
-- ❌ `ImportProgressEvent`/`ExportProgressEvent` 已定义但未 emit
+- ❌ `ImportProgressEvent` 已定义但未 emit（`ExportProgressEvent` 已接入导出流程）
 - ❌ `video.xml` 帧率硬编码 30fps（`formats/mod.rs`）
 - ❌ 插件 UI 试运行（单帧/片段调试）
 

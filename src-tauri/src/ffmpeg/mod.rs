@@ -35,7 +35,9 @@ impl ExportCancel {
         self.flag.store(true, Ordering::SeqCst);
     }
 
-    fn cancelled(&self) -> bool {
+    /// 取消标记是否已置位。`pub(crate)` 供 commands 层在注册表
+    /// 测试与未来的取消状态查询中复用。
+    pub(crate) fn cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
     }
 }
@@ -140,6 +142,38 @@ pub fn export_segments(
     app_handle: &AppHandle,
     batch: ExportBatchRequest<'_>,
 ) -> Result<ExportBatchResult, Box<dyn std::error::Error>> {
+    let ffmpeg = resolve_ffmpeg(app_handle)
+        .ok_or("未找到 FFmpeg，请在设置中配置 ffmpeg 路径或将其加入 PATH")?;
+
+    let ffprobe = if batch.export_mode == ExportMode::StreamCopy {
+        None
+    } else {
+        Some(resolve_ffprobe(app_handle).ok_or(
+            "帧精确导出依赖 FFprobe，请在设置中配置 ffprobe 路径，或确保 ffmpeg 所在目录包含 ffprobe",
+        )?)
+    };
+
+    let app = app_handle.clone();
+    let emit: ProgressEmitter = Arc::new(move |event| emit_progress(&app, event));
+    export_segments_inner(&ffmpeg, ffprobe.as_deref(), batch, emit)
+}
+
+/// 进度事件通道：生产环境转发到 Tauri `export://progress`；测试注入
+/// 收集器后可以不依赖 `AppHandle` 验证批次级事件序列。
+pub type ProgressEmitter = Arc<dyn Fn(ExportProgressEvent) + Send + Sync>;
+
+/// 批次导出的核心实现，与 Tauri 运行时解耦（可注入事件收集器做
+/// 事件序列断言）。进度不变量：
+/// - 单段中间进度 ≤ 0.999 且单调递增，段完成事件由本层统一发布——
+///   总体进度因此单调不回退，且 100% 只出现在批次收尾事件里
+///   （最后一个被处理片段不发段完成事件，由收尾事件一并关账）；
+/// - `completed` 计入成功、失败与被取消的片段（批次视角的"已处理"）。
+pub(crate) fn export_segments_inner(
+    ffmpeg: &Path,
+    ffprobe: Option<&Path>,
+    batch: ExportBatchRequest<'_>,
+    emit: ProgressEmitter,
+) -> Result<ExportBatchResult, Box<dyn std::error::Error>> {
     let ExportBatchRequest {
         video_path,
         marks,
@@ -149,16 +183,6 @@ pub fn export_segments(
         selection,
         cancel,
     } = batch;
-    let ffmpeg = resolve_ffmpeg(app_handle)
-        .ok_or("未找到 FFmpeg，请在设置中配置 ffmpeg 路径或将其加入 PATH")?;
-
-    let ffprobe = if export_mode == ExportMode::StreamCopy {
-        None
-    } else {
-        Some(resolve_ffprobe(app_handle).ok_or(
-            "帧精确导出依赖 FFprobe，请在设置中配置 ffprobe 路径，或确保 ffmpeg 所在目录包含 ffprobe",
-        )?)
-    };
 
     std::fs::create_dir_all(output_dir)?;
 
@@ -189,26 +213,26 @@ pub fn export_segments(
     let total = jobs.len();
     let mut overall = OverallProgress::new(total);
     let mut outcomes: Vec<ExportSegmentOutcome> = Vec::new();
+    let last_overall = Arc::new(Mutex::new(0.0_f64));
     let ctx = ExportCtx {
-        ffmpeg: &ffmpeg,
-        ffprobe: ffprobe.as_deref(),
+        ffmpeg,
+        ffprobe,
         input: video_path,
-        app_handle,
+        emit: &emit,
         task_id,
         total,
         export_mode,
         cancel: &cancel,
+        last_overall: &last_overall,
     };
 
-    emit_progress(
-        app_handle,
-        ExportProgressEvent {
-            overall_progress: 0.0,
-            ..base_progress_event(task_id, total, 0.0, ExportStatus::Running)
-        },
-    );
+    emit(ExportProgressEvent {
+        overall_progress: 0.0,
+        ..base_progress_event(task_id, total, 0.0, ExportStatus::Running)
+    });
 
-    for (index, mark) in jobs {
+    let mut jobs_iter = jobs.into_iter().peekable();
+    while let Some((index, mark)) = jobs_iter.next() {
         if cancel.cancelled() {
             break;
         }
@@ -220,17 +244,14 @@ pub fn export_segments(
         let output_path = output_dir.join(output_filename(video_stem, index, &mark.label));
 
         // 分段开始事件：current_segment 切到本段。
-        emit_progress(
-            app_handle,
-            ExportProgressEvent {
-                completed: overall.completed,
-                current_segment: Some(mark.label.clone()),
-                segment_index: Some(index),
-                segment_progress: Some(0.0),
-                overall_progress: overall.overall(0.0),
-                ..base_progress_event(task_id, total, 0.0, ExportStatus::Running)
-            },
-        );
+        emit(ExportProgressEvent {
+            completed: overall.completed,
+            current_segment: Some(mark.label.clone()),
+            segment_index: Some(index),
+            segment_progress: Some(0.0),
+            overall_progress: overall.overall(0.0),
+            ..base_progress_event(task_id, total, 0.0, ExportStatus::Running)
+        });
 
         let result = export_one(
             &ctx,
@@ -254,8 +275,8 @@ pub fn export_segments(
                 });
             }
             Err(error) => {
-                // 失败与取消都删除残缺文件：截断产物不能留给用户当成品。
-                remove_partial(&output_path);
+                // 残缺清理在 export_one 内完成：ffmpeg 只写 `.part` 临时文件，
+                // 失败/取消时删除它；已存在的同名成品文件全程不被触碰。
                 outcomes.push(ExportSegmentOutcome {
                     segment_index: index,
                     mark_id: mark.id.clone(),
@@ -266,16 +287,23 @@ pub fn export_segments(
             }
         }
 
-        overall.completed += 1;
-        let segment_done_status = if cancelled && outcomes.last().is_some_and(|o| o.error.is_some())
-        {
-            ExportStatus::Cancelled
-        } else {
-            ExportStatus::Running
-        };
-        emit_progress(
-            app_handle,
-            ExportProgressEvent {
+        // 完成计数递增后，本段权重整体并入 completed——段完成事件用
+        // overall(0.0) 计算，不会把本段重复计入。总体进度因此单调：
+        // 中间事件 cap 在 0.999 段进度（见 parse_progress_stream）。
+        // 例外：被取消（kill）的段不是"已完成的工作"——不计入 completed，
+        // 取消收尾定格在最后实际上报的总体百分比，而非凑出 100%。
+        if !cancelled {
+            overall.completed += 1;
+        }
+
+        // 收尾判定：取消或被跳过片段使本段成为最后一个被处理的段时，
+        // 不发段完成事件——100%（或取消定格值）只允许出现在紧随其后的
+        // 批次收尾事件里，"总体进度先于批次完成触达 100%"的形态被
+        // 结构性排除（评审阻断项 2）。
+        let remaining_after_this = jobs_iter.peek().is_some();
+        if !cancelled && remaining_after_this {
+            let done_overall = overall.overall(0.0);
+            emit(ExportProgressEvent {
                 completed: overall.completed,
                 current_segment: Some(mark.label.clone()),
                 segment_index: Some(index),
@@ -284,18 +312,12 @@ pub fn export_segments(
                 } else {
                     Some(100.0)
                 },
-                overall_progress: overall.overall(
-                    if outcomes.last().is_some_and(|o| o.error.is_some()) {
-                        0.0
-                    } else {
-                        1.0
-                    },
-                ),
-                eta_seconds: overall.eta_seconds(overall.overall(1.0)),
+                overall_progress: done_overall,
+                eta_seconds: overall.eta_seconds(done_overall),
                 error: outcomes.last().and_then(|o| o.error.clone()),
-                ..base_progress_event(task_id, total, 0.0, segment_done_status)
-            },
-        );
+                ..base_progress_event(task_id, total, done_overall, ExportStatus::Running)
+            });
+        }
 
         if cancelled {
             break;
@@ -312,29 +334,29 @@ pub fn export_segments(
         ExportStatus::Completed
     };
     let final_overall = if was_cancelled {
-        overall.overall(0.0)
+        // 定格到取消前最后一次实际上报的总进度：既不回退（取 max），
+        // 也不把未完成的工作算成 100%。
+        let frozen = last_overall.lock().map(|v| *v).unwrap_or(0.0);
+        overall.overall(0.0).max(frozen)
     } else {
         100.0
     };
-    emit_progress(
-        app_handle,
-        ExportProgressEvent {
-            completed: overall.completed,
-            overall_progress: final_overall,
-            eta_seconds: if was_cancelled { None } else { Some(0.0) },
-            error: if was_cancelled {
-                Some("导出已取消".to_string())
-            } else if any_failed {
-                Some(format!(
-                    "{} 个片段导出失败",
-                    outcomes.iter().filter(|o| o.error.is_some()).count()
-                ))
-            } else {
-                None
-            },
-            ..base_progress_event(task_id, total, final_overall, final_status)
+    emit(ExportProgressEvent {
+        completed: overall.completed,
+        overall_progress: final_overall,
+        eta_seconds: if was_cancelled { None } else { Some(0.0) },
+        error: if was_cancelled {
+            Some("导出已取消".to_string())
+        } else if any_failed {
+            Some(format!(
+                "{} 个片段导出失败",
+                outcomes.iter().filter(|o| o.error.is_some()).count()
+            ))
+        } else {
+            None
         },
-    );
+        ..base_progress_event(task_id, total, final_overall, final_status)
+    });
 
     Ok(ExportBatchResult {
         schema_version: SCHEMA_VERSION.to_string(),
@@ -344,6 +366,7 @@ pub fn export_segments(
     })
 }
 
+/// 删除 `.part` 临时产物。只用于残缺清理，绝不触碰正式导出文件。
 fn remove_partial(path: &Path) {
     if path.exists() {
         if let Err(error) = std::fs::remove_file(path) {
@@ -352,16 +375,42 @@ fn remove_partial(path: &Path) {
     }
 }
 
+/// 导出临时文件路径：`{目标名}.part`。ffmpeg 全程只写临时文件，
+/// 成功后原子发布；目标目录里已存在的同名文件在导出失败时字节不变。
+fn part_path_for(output: &Path) -> std::path::PathBuf {
+    let mut name = output.as_os_str().to_os_string();
+    name.push(".part");
+    std::path::PathBuf::from(name)
+}
+
+/// 原子发布：成功完成后把 `.part` 重命名为正式文件名。
+/// Windows 与 Unix 的 `rename` 在目标已存在时都会原子替换
+/// （Windows 走 `MoveFileExW` + `MOVEFILE_REPLACE_EXISTING`），
+/// 因此"覆盖"只在产物完整写完之后发生。
+fn publish_export(part: &Path, target: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::rename(part, target).map_err(|error| {
+        // 发布失败时保留 `.part`：完整编码结果值得用户手动救回。
+        log::warn!(
+            "导出结果发布失败（临时文件保留在 {}）：{error}",
+            part.display()
+        );
+        format!("导出完成但无法写入 {}：{error}", target.display()).into()
+    })
+}
+
 /// 批次级上下文：单个片段导出所共享的不可变依赖。
 struct ExportCtx<'a> {
     ffmpeg: &'a Path,
     ffprobe: Option<&'a Path>,
     input: &'a Path,
-    app_handle: &'a AppHandle,
+    emit: &'a ProgressEmitter,
     task_id: &'a str,
     total: usize,
     export_mode: ExportMode,
     cancel: &'a Arc<ExportCancel>,
+    /// 最近一次已上报的总体百分比：取消收尾时定格到真实进度，
+    /// 而不是把中途被 kill 的段计作"完成"凑出 100%（评审阻断项 2）。
+    last_overall: &'a Arc<Mutex<f64>>,
 }
 
 /// 单个片段导出：流复制或帧精确，统一走 spawn + `-progress pipe:1`。
@@ -375,10 +424,14 @@ fn export_one(
     label: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let input = ctx.input;
+    // ffmpeg 只写 `.part` 临时文件：失败/取消时只需清理临时文件，
+    // 输出目录中已存在的同名成品全程保持字节不变（评审阻断项 1）。
+    let part_path = part_path_for(output);
     let args = match ctx.export_mode {
-        ExportMode::StreamCopy => build_stream_copy_args(input, start, end, output),
+        ExportMode::StreamCopy => build_stream_copy_args(input, start, end, &part_path),
         ExportMode::FrameAccurate => {
             let probe_binary = ctx.ffprobe.ok_or("帧精确导出缺少 ffprobe")?;
+            // 探测失败发生在 ffmpeg 启动前：不产生任何产物，也不触碰既有文件。
             let probe = probe_source(probe_binary, input)?;
             build_reencode_args(
                 input,
@@ -386,21 +439,24 @@ fn export_one(
                 end - start,
                 reencode_encoder(&probe.codec_name),
                 probe.has_audio,
-                output,
+                &part_path,
             )
         }
     };
 
     let duration_us = ((end - start) * 1_000_000.0).max(1.0);
-    let app = ctx.app_handle.clone();
+    let emit = Arc::clone(ctx.emit);
     let task = ctx.task_id.to_string();
     let total = ctx.total;
     let segment_label = label.to_string();
     // 分段百分比 → 事件。闭包在 stdout 读取线程里调用，emit 本身是线程安全的；
     // 按值拷贝 OverallProgress 的字段（不能捕获引用：闭包需 'static）。
+    // 中间进度被上游 cap 在 0.999（见 parse_progress_stream），段的
+    // "完成" 只由批次层在 completed 递增后发布——保证总体进度单调不回退。
     let completed_before = overall.completed;
     let total_segments = overall.total;
     let started_at = overall.started_at;
+    let tracker = Arc::clone(ctx.last_overall);
     let on_fraction = move |fraction: f64| {
         let percent = (fraction * 100.0).clamp(0.0, 100.0);
         let segment_overall = OverallProgress {
@@ -409,21 +465,29 @@ fn export_one(
             started_at,
         };
         let overall_percent = segment_overall.overall(fraction);
-        emit_progress(
-            &app,
-            ExportProgressEvent {
-                completed: completed_before,
-                current_segment: Some(segment_label.clone()),
-                segment_index: Some(segment_index),
-                segment_progress: Some(percent),
-                overall_progress: overall_percent,
-                eta_seconds: segment_overall.eta_seconds(overall_percent),
-                ..base_progress_event(&task, total, overall_percent, ExportStatus::Running)
-            },
-        );
+        if let Ok(mut slot) = tracker.lock() {
+            *slot = overall_percent;
+        }
+        emit(ExportProgressEvent {
+            completed: completed_before,
+            current_segment: Some(segment_label.clone()),
+            segment_index: Some(segment_index),
+            segment_progress: Some(percent),
+            overall_progress: overall_percent,
+            eta_seconds: segment_overall.eta_seconds(overall_percent),
+            ..base_progress_event(&task, total, overall_percent, ExportStatus::Running)
+        });
     };
 
-    run_ffmpeg(ctx.ffmpeg, &args, duration_us, ctx.cancel, on_fraction)
+    let result = run_ffmpeg(ctx.ffmpeg, &args, duration_us, ctx.cancel, on_fraction);
+    match result {
+        Ok(()) => publish_export(&part_path, output),
+        Err(error) => {
+            // 截断产物不能留给用户当成品；`.part` 之外的文件一律不动。
+            remove_partial(&part_path);
+            Err(error)
+        }
+    }
 }
 
 /// spawn ffmpeg 并等待完成；`-progress pipe:1` 行流由独立线程解析，
@@ -440,6 +504,11 @@ fn run_ffmpeg(
     command
         .args(args)
         .arg("-nostats")
+        // 默认 stats_period 0.5s 对短片段太稀：一秒级片段常常全程只有
+        // end 块，UI 看起来"卡住不动"。收紧到 0.1s——生产侧已有 0.5%
+        // 节流，事件量可控（ffmpeg ≥3.1 支持该选项）。
+        .arg("-stats_period")
+        .arg("0.1")
         .arg("-progress")
         .arg("pipe:1")
         .stdin(Stdio::null())
@@ -462,7 +531,7 @@ fn run_ffmpeg(
 
     // stderr 会被 ffmpeg 的常规日志持续写入：若不排空，缓冲区满后 ffmpeg
     // 阻塞，表现为假死。单独线程收集（限长，错误信息通常在尾部）。
-    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let stderr_tail = Arc::new(Mutex::new(ByteTail::new()));
     let stderr_sink = Arc::clone(&stderr_tail);
     let stderr_thread = std::thread::spawn(move || drain_stderr(stderr, stderr_sink));
 
@@ -492,43 +561,68 @@ fn run_ffmpeg(
     outcome
 }
 
+/// 有界字节尾缓冲：只保留最后 32 KiB。纯字节操作——不存在 UTF-8
+/// 字符边界问题，任何写入都不会 panic（`String::drain` 在多字节
+/// 字符中间裁剪会 panic 并毒化互斥锁，评审阻断项 3）。
+struct ByteTail {
+    buf: Vec<u8>,
+}
+
+impl ByteTail {
+    const CAP: usize = 32 * 1024;
+
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        if self.buf.len() > Self::CAP {
+            let excess = self.buf.len() - Self::CAP;
+            self.buf.drain(..excess);
+        }
+    }
+
+    /// 容错解码尾部文本：非法 UTF-8 以 U+FFFD 占位，不丢诊断。
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf).to_string()
+    }
+}
+
 /// 收集 stderr 尾部（限 32 KiB，防内存膨胀），供失败时拼错误信息。
-fn drain_stderr(stderr: impl Read, sink: Arc<Mutex<String>>) {
-    let mut reader = BufReader::new(stderr);
-    let mut line = String::new();
+/// 按字节读取至 EOF：ffmpeg 可能输出非 UTF-8 字节（本地化错误信息、
+/// 二进制流名），逐行 `read_line(String)` 遇非法 UTF-8 会提前退出并
+/// 丢弃后续诊断；锁中毒后按无输出口径降级，不再二次 panic。
+fn drain_stderr(stderr: impl Read, sink: Arc<Mutex<ByteTail>>) {
+    let mut reader = BufReader::with_capacity(8 * 1024, stderr);
+    let mut chunk = [0u8; 4096];
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
+        match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
-            Ok(_) => {
-                if let Ok(mut buf) = sink.lock() {
-                    buf.push_str(&line);
-                    const CAP: usize = 32 * 1024;
-                    if buf.len() > CAP {
-                        let excess = buf.len() - CAP;
-                        buf.drain(..excess);
-                    }
+            Ok(n) => {
+                if let Ok(mut tail) = sink.lock() {
+                    tail.push(&chunk[..n]);
                 }
             }
         }
     }
 }
 
-fn ffmpeg_error_message(stderr_tail: &Arc<Mutex<String>>) -> Box<dyn std::error::Error> {
+fn ffmpeg_error_message(stderr_tail: &Arc<Mutex<ByteTail>>) -> Box<dyn std::error::Error> {
     let tail = stderr_tail
         .lock()
-        .map(|buf| {
-            buf.trim()
-                .lines()
-                .rev()
-                .take(6)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
+        .map(|tail| tail.text())
         .unwrap_or_default();
+    let tail = tail
+        .trim()
+        .lines()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
     if tail.is_empty() {
         "FFmpeg 导出失败（无错误输出）".to_string().into()
     } else {
@@ -559,22 +653,28 @@ fn parse_progress_stream(stdout: impl Read, duration_us: f64, on_fraction: impl 
                         out_time_us = value.parse::<f64>().ok();
                     }
                 }
-                "progress" => {
-                    match value {
-                        "continue" => {
-                            if let Some(us) = out_time_us {
-                                let fraction = us / duration_us;
-                                // 节流：百分比变化 ≥0.5 才上报，避免 UI 抖动。
-                                if (fraction * 100.0 - last_reported).abs() >= 0.5 {
-                                    last_reported = fraction * 100.0;
-                                    on_fraction(fraction.clamp(0.0, 1.0));
-                                }
+                "progress" if value == "continue" => {
+                    {
+                        if let Some(us) = out_time_us {
+                            let fraction = us / duration_us;
+                            // 节流：百分比变化 ≥0.5 才上报，避免 UI 抖动。
+                            // cap 0.999：段的"完成"只允许由批次层在
+                            // completed 递增后发布，否则总体进度会重复
+                            // 计数提前触达 100% 再回退（评审阻断项 2）。
+                            // 单调钳制：ffmpeg 的 out_time 在音画交织封装时
+                            // 本身会回退（音轨 mux 位置超前于视频包），
+                            // 上报值必须只增不减。
+                            let reported = fraction * 100.0;
+                            // 回退块（reported < last_reported）天然过不了
+                            // +0.5 节流阈值，等于被丢弃——单调性由节流条件保证。
+                            if reported >= last_reported + 0.5 {
+                                last_reported = reported;
+                                on_fraction(fraction.clamp(0.0, 0.999));
                             }
-                            out_time_us = None;
                         }
-                        "end" if last_reported < 100.0 => on_fraction(1.0),
-                        _ => {}
+                        out_time_us = None;
                     }
+                    // progress=end 不上报 1.0：完成事件由批次层统一发布。
                 }
                 _ => {}
             }
@@ -615,6 +715,9 @@ fn build_stream_copy_args(input: &Path, start: f64, end: f64, output: &Path) -> 
         "make_zero".into(),
     ]);
 
+    // 产物约定为 MP4，但写入目标是 `.part` 临时文件——扩展名无法
+    // 再用于猜测 muxer，必须显式指定格式。
+    args.extend(["-f".into(), "mp4".into()]);
     args.push(output.as_os_str().to_os_string());
     args
 }
@@ -786,8 +889,12 @@ fn build_reencode_args(
     args.extend([
         "-movflags".into(),
         "+faststart+negative_cts_offsets".into(),
-        output.as_os_str().to_os_string(),
+        // 产物约定为 MP4，但写入目标是 `.part` 临时文件——扩展名无法
+        // 再用于猜测 muxer，必须显式指定格式。
+        "-f".into(),
+        "mp4".into(),
     ]);
+    args.push(output.as_os_str().to_os_string());
     args
 }
 
@@ -863,21 +970,77 @@ progress=end
         });
         let values = fractions.lock().unwrap();
         // 第一块 12.5% 上报；第二块 out_time_us 已重置回退到 ms（37.5% 变化 >0.5 上报）；
-        // end 块补到 100%。
+        // end 块不上报——段的完成事件只由批次层发布（否则总体进度重复计数）。
         assert!(values.len() >= 2, "progress blocks should emit: {values:?}");
         assert!((values[0] - 0.125).abs() < 1e-6);
-        assert_eq!(*values.last().unwrap(), 1.0);
+        assert!(
+            values.iter().all(|f| *f <= 0.999),
+            "中间进度必须 cap 在 0.999：{values:?}"
+        );
     }
 
     #[test]
-    fn progress_end_without_intermediate_still_completes() {
-        // 流复制极快场景：可能只有 end 块，也必须收敛到 100%。
+    fn progress_end_block_emits_nothing_from_stream_layer() {
+        // 流复制极快场景可能只有 end 块。run 层不上报 1.0——"完成"由
+        // 批次层在 completed 递增后统一发布，总体进度才不会重复计数。
         let fractions: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&fractions);
         parse_progress_stream("progress=end\n".as_bytes(), 1_000_000.0, move |fraction| {
             sink.lock().unwrap().push(fraction);
         });
-        assert_eq!(fractions.lock().unwrap().as_slice(), &[1.0]);
+        assert!(fractions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn intermediate_progress_capped_below_completion() {
+        // 单块 out_time 已达时长：仍按中间事件 cap 0.999 上报，
+        // 100% 只允许出现在批次层的段完成事件里。
+        let fractions: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&fractions);
+        parse_progress_stream(
+            "out_time_us=4000000\nprogress=continue\n".as_bytes(),
+            4_000_000.0,
+            move |fraction| {
+                sink.lock().unwrap().push(fraction);
+            },
+        );
+        let values = fractions.lock().unwrap();
+        assert_eq!(values.len(), 1);
+        assert!((values[0] - 0.999).abs() < 1e-9);
+    }
+
+    // ---- stderr 字节尾缓冲（评审阻断项 3）----
+
+    #[test]
+    fn byte_tail_truncates_oversized_log_without_panic() {
+        let mut tail = ByteTail::new();
+        let oversized = vec![b'x'; ByteTail::CAP * 2];
+        tail.push(&oversized);
+        assert_eq!(tail.buf.len(), ByteTail::CAP);
+    }
+
+    #[test]
+    fn byte_tail_tolerates_invalid_utf8() {
+        // 多字节 UTF-8 字符被字节边界截断时必须容错（String::drain
+        // 在字符中间裁剪会 panic——这正是要防的缺陷形态）。
+        let mut tail = ByteTail::new();
+        tail.push(&[0xE4, 0xB8]); // 半个中文字符
+        tail.push("错误信息".as_bytes());
+        let text = tail.text();
+        assert!(text.contains("错误信息"));
+        // 截断残字节以替换符呈现，不 panic。
+        assert!(text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn drain_stderr_collects_binary_output() {
+        // ffmpeg 可能输出非 UTF-8 字节：读取必须到 EOF，不能中途放弃。
+        let mut payload = vec![0xFF, 0xFE, 0x00];
+        payload.extend_from_slice("error happened".as_bytes());
+        payload.extend_from_slice(&[b'\n'; 10]);
+        let sink = Arc::new(Mutex::new(ByteTail::new()));
+        drain_stderr(payload.as_slice(), Arc::clone(&sink));
+        assert!(sink.lock().unwrap().text().contains("error happened"));
     }
 
     // ---- ffprobe 输出解析 ----
@@ -1303,7 +1466,10 @@ progress=end
 
         let probe = probe_source(&ffprobe, &source).expect("probe");
         let output = dir.path().join("clip.mp4");
-        let args = build_reencode_args(
+        // 320x240 veryfast 编码比实时快得多，全程可能赶不上一个
+        // stats_period 周期（中间块为零不是缺陷）。这里强制 veryslow
+        // 让编码耗时 >> 1s，进度块的出现才成为可断言的行为。
+        let mut args = build_reencode_args(
             &source,
             1.0,
             4.0,
@@ -1311,6 +1477,9 @@ progress=end
             probe.has_audio,
             &output,
         );
+        if let Some(pos) = args.iter().position(|a| a == "veryfast") {
+            args[pos] = "veryslow".into();
+        }
         let fractions: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&fractions);
         run_ffmpeg(
@@ -1324,8 +1493,16 @@ progress=end
         )
         .expect("reencode");
         let values = fractions.lock().unwrap();
-        assert!(!values.is_empty(), "-progress pipe:1 应产生中间进度");
-        assert_eq!(*values.last().unwrap(), 1.0, "结束时应达到 100%");
+        // -stats_period 0.1 保证 4 秒素材的重编码必有多个中间进度块。
+        assert!(
+            values.len() >= 2,
+            "-progress pipe:1 应产生多个中间进度：{values:?}"
+        );
+        // 中间事件 cap 0.999：100% 由批次层在段完成后发布，run 层不上报。
+        assert!(
+            values.iter().all(|f| *f <= 0.999 + 1e-9),
+            "run 层进度必须 < 100%：{values:?}"
+        );
         // 单调不减：进度不可回退。
         assert!(
             values.windows(2).all(|w| w[1] >= w[0] - 1e-9),
@@ -1372,5 +1549,332 @@ progress=end
             started.elapsed().as_secs() < 20,
             "取消必须快速生效而非等整段编完"
         );
+    }
+
+    // ---- 批次级回归测试（评审阻断项 1/2 的事件序列与原子性断言）----
+
+    /// 批次测试的参数包：8+ 参函数会触发 clippy，测试台结构化更清晰。
+    struct TestBatch<'a> {
+        video: &'a Path,
+        marks: &'a [Mark],
+        output_dir: &'a Path,
+        export_mode: ExportMode,
+        selection: Option<&'a [usize]>,
+        cancel: Arc<ExportCancel>,
+    }
+
+    /// 收集事件并驱动批次导出的测试台：注入 emit 收集器替代 Tauri。
+    fn run_test_batch(
+        ffmpeg: &Path,
+        ffprobe: Option<&Path>,
+        spec: TestBatch<'_>,
+    ) -> (
+        Result<ExportBatchResult, Box<dyn std::error::Error>>,
+        Vec<ExportProgressEvent>,
+    ) {
+        let events: Arc<Mutex<Vec<ExportProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let emit: ProgressEmitter = Arc::new(move |event| {
+            sink.lock().unwrap().push(event);
+        });
+        let batch = ExportBatchRequest {
+            video_path: spec.video,
+            marks: spec.marks,
+            output_dir: spec.output_dir,
+            export_mode: spec.export_mode,
+            task_id: "test-task",
+            selection: spec.selection,
+            cancel: spec.cancel,
+        };
+        let result = export_segments_inner(ffmpeg, ffprobe, batch, emit);
+        let collected = events.lock().unwrap().clone();
+        (result, collected)
+    }
+
+    fn make_batch_marks(count: usize) -> Vec<Mark> {
+        (0..count)
+            .map(|i| Mark {
+                id: format!("mark-{i}"),
+                start_time: i as f64 * 2.0,
+                end_time: Some(i as f64 * 2.0 + 1.5),
+                label: format!("片段{i}"),
+                color: None,
+                confidence: None,
+                source_plugin: None,
+                thumbnail_path: None,
+                metadata: std::collections::HashMap::new(),
+            })
+            .collect()
+    }
+
+    /// 评审阻断项 2 的核心断言：批次全程总体进度单调不减、
+    /// 只有最后的批次完成事件允许到 100%。
+    fn assert_overall_monotonic_and_completes(events: &[ExportProgressEvent]) {
+        let overalls: Vec<f64> = events.iter().map(|event| event.overall_progress).collect();
+        assert!(
+            overalls.windows(2).all(|w| w[1] >= w[0] - 1e-9),
+            "overall_progress 必须单调不减：{overalls:?}"
+        );
+        for (index, event) in events.iter().enumerate() {
+            if index + 1 < events.len() {
+                assert!(
+                    event.overall_progress < 100.0 - 1e-9,
+                    "批次完成前不允许触达 100%（第 {index} 个事件 overall={}）",
+                    event.overall_progress
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batch_events_monotonic_and_complete_at_end() {
+        let Some((ffmpeg, ffprobe)) = tools_in_path() else {
+            eprintln!("skip: ffmpeg/ffprobe not in PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        make_test_video(&ffmpeg, &source, 10);
+        let out_dir = dir.path().join("out");
+        let marks = make_batch_marks(3);
+
+        let (result, events) = run_test_batch(
+            &ffmpeg,
+            Some(&ffprobe),
+            TestBatch {
+                video: &source,
+                marks: &marks,
+                output_dir: &out_dir,
+                export_mode: ExportMode::FrameAccurate,
+                selection: None,
+                cancel: Arc::new(ExportCancel::new()),
+            },
+        );
+        let batch = result.expect("batch should succeed");
+        assert!(!batch.cancelled);
+        assert_eq!(batch.outcomes.len(), 3);
+        assert!(batch.outcomes.iter().all(|o| o.path.is_some()));
+
+        assert_overall_monotonic_and_completes(&events);
+        let last = events.last().unwrap();
+        assert_eq!(last.status, ExportStatus::Completed);
+        assert!((last.overall_progress - 100.0).abs() < 1e-9);
+        assert!(events.iter().all(|event| event.task_id == "test-task"));
+
+        // 段内中间进度事件在 veryslow 的 run 级集成测试单独覆盖：
+        // 批次测试的短片段编码耗时远小于 stats_period 周期，
+        // 真实场景里这种快片段本来就没有中间块——不在这里硬造。
+        // 不变量（单调 + 批次完成前不触达 100%）与速度无关，已覆盖。
+
+        // 每个产物的 segment_index 保持 marks 数组原始下标。
+        for outcome in &batch.outcomes {
+            assert!(outcome.segment_index < 3);
+        }
+    }
+
+    #[test]
+    fn batch_failed_segment_does_not_stop_following_segments() {
+        let Some((ffmpeg, ffprobe)) = tools_in_path() else {
+            eprintln!("skip: ffmpeg/ffprobe not in PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        make_test_video(&ffmpeg, &source, 10);
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let marks = make_batch_marks(2);
+
+        // 用同名目录阻断第 0 段的 `.part` 写入——ffmpeg 打开输出必失败。
+        let blocked = part_path_for(&out_dir.join(output_filename("source", 0, &marks[0].label)));
+        std::fs::create_dir_all(&blocked).unwrap();
+
+        let (result, events) = run_test_batch(
+            &ffmpeg,
+            Some(&ffprobe),
+            TestBatch {
+                video: &source,
+                marks: &marks,
+                output_dir: &out_dir,
+                export_mode: ExportMode::StreamCopy,
+                selection: None,
+                cancel: Arc::new(ExportCancel::new()),
+            },
+        );
+        let batch = result.expect("batch returns, does not abort");
+        assert_eq!(batch.outcomes.len(), 2, "失败的段不得中断后续片段");
+        assert!(batch.outcomes[0].error.is_some());
+        assert!(batch.outcomes[0].path.is_none());
+        assert!(batch.outcomes[1].path.is_some(), "后续片段仍应成功");
+
+        let last = events.last().unwrap();
+        assert_eq!(last.status, ExportStatus::Failed);
+        assert_overall_monotonic_and_completes(&events);
+    }
+
+    #[test]
+    fn batch_cancel_marks_unfinished_and_removes_part_file() {
+        let Some((ffmpeg, ffprobe)) = tools_in_path() else {
+            eprintln!("skip: ffmpeg/ffprobe not in PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        make_test_video(&ffmpeg, &source, 30);
+        let out_dir = dir.path().join("out");
+        // 覆盖到接近源末尾的长段：编码时间足够长，取消能落在段内。
+        let marks = vec![Mark {
+            id: "long".to_string(),
+            start_time: 0.0,
+            end_time: Some(25.0),
+            label: "长片段".to_string(),
+            color: None,
+            confidence: None,
+            source_plugin: None,
+            thumbnail_path: None,
+            metadata: std::collections::HashMap::new(),
+        }];
+
+        let cancel = Arc::new(ExportCancel::new());
+        let cancel_in_timer = Arc::clone(&cancel);
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            cancel_in_timer.request();
+        });
+
+        let (result, events) = run_test_batch(
+            &ffmpeg,
+            Some(&ffprobe),
+            TestBatch {
+                video: &source,
+                marks: &marks,
+                output_dir: &out_dir,
+                export_mode: ExportMode::FrameAccurate,
+                selection: None,
+                cancel,
+            },
+        );
+        timer.join().unwrap();
+        let batch = result.expect("batch returns");
+        assert!(batch.cancelled);
+        assert_eq!(batch.outcomes.len(), 1);
+        assert!(batch.outcomes[0].error.is_some());
+        assert!(batch.outcomes[0].path.is_none());
+
+        let last = events.last().unwrap();
+        assert_eq!(last.status, ExportStatus::Cancelled);
+        assert!(last.overall_progress < 100.0 - 1e-9);
+
+        // 取消后无残缺产物：正式文件与 `.part` 都不存在。
+        let final_name = out_dir.join(output_filename("source", 0, "长片段"));
+        assert!(!final_name.exists(), "取消不得留下正式产物");
+        assert!(!part_path_for(&final_name).exists(), "取消必须清理 .part");
+    }
+
+    // ---- 原子发布（评审阻断项 1）----
+
+    fn test_export_ctx<'a>(
+        ffmpeg: &'a Path,
+        ffprobe: Option<&'a Path>,
+        input: &'a Path,
+        export_mode: ExportMode,
+        cancel: &'a Arc<ExportCancel>,
+    ) -> (ExportCtx<'a>, Arc<Mutex<Vec<ExportProgressEvent>>>) {
+        let events: Arc<Mutex<Vec<ExportProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let emit: ProgressEmitter = Arc::new(move |event| {
+            sink.lock().unwrap().push(event);
+        });
+        let ctx = ExportCtx {
+            ffmpeg,
+            ffprobe,
+            input,
+            emit: Box::leak(Box::new(emit)),
+            task_id: "test-task",
+            total: 1,
+            export_mode,
+            cancel,
+            last_overall: Box::leak(Box::new(Arc::new(Mutex::new(0.0_f64)))),
+        };
+        // leak 仅发生在测试里且每用例一次，量级可忽略；
+        // 这里必须 'static 之外的灵活生命周期，leak 是测试可接受的取舍。
+        (ctx, events)
+    }
+
+    #[test]
+    fn atomic_publish_overwrites_existing_target_only_after_success() {
+        let Some((ffmpeg, ffprobe)) = tools_in_path() else {
+            eprintln!("skip: ffmpeg/ffprobe not in PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        make_test_video(&ffmpeg, &source, 8);
+        let cancel = Arc::new(ExportCancel::new());
+
+        // 场景一：成功覆盖——目标内容被替换，且无 .part 残留。
+        let target = dir.path().join("clip.mp4");
+        std::fs::write(&target, b"old bytes").unwrap();
+        let (ctx, _events) = test_export_ctx(
+            &ffmpeg,
+            Some(&ffprobe),
+            &source,
+            ExportMode::StreamCopy,
+            &cancel,
+        );
+        let overall = OverallProgress::new(1);
+        export_one(&ctx, 1.0, 3.0, &target, &overall, 0, "片段").expect("export");
+        assert_ne!(std::fs::read(&target).unwrap(), b"old bytes");
+        assert!(!part_path_for(&target).exists(), "成功后不得残留 .part");
+
+        // 场景二：失败——目标字节不变、无 .part 残留。
+        let garbage = dir.path().join("garbage.mp4");
+        std::fs::write(&garbage, b"not a video").unwrap();
+        let target2 = dir.path().join("keep.mp4");
+        std::fs::write(&target2, b"precious bytes").unwrap();
+        // 用帧精确模式让探测在 ffmpeg 启动前失败（连 .part 都不会创建）。
+        let (ctx2, _events2) = test_export_ctx(
+            &ffmpeg,
+            Some(&ffprobe),
+            &garbage,
+            ExportMode::FrameAccurate,
+            &cancel,
+        );
+        let result = export_one(&ctx2, 1.0, 3.0, &target2, &overall, 0, "片段");
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&target2).unwrap(), b"precious bytes");
+        assert!(!part_path_for(&target2).exists());
+
+        // 场景三：ffmpeg 写入中途失败——目标仍字节不变。
+        let target3 = dir.path().join("mid.mp4");
+        std::fs::write(&target3, b"mid precious").unwrap();
+        // 输出 .part 路径被同名目录阻断：ffmpeg 启动后立刻写失败。
+        std::fs::create_dir_all(part_path_for(&target3)).unwrap();
+        let (ctx3, _events3) = test_export_ctx(
+            &ffmpeg,
+            Some(&ffprobe),
+            &source,
+            ExportMode::StreamCopy,
+            &cancel,
+        );
+        let result = export_one(&ctx3, 1.0, 3.0, &target3, &overall, 0, "片段");
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&target3).unwrap(), b"mid precious");
+
+        // 场景四：取消——目标字节不变。
+        let target4 = dir.path().join("cancelled.mp4");
+        std::fs::write(&target4, b"keep me").unwrap();
+        let cancel4 = Arc::new(ExportCancel::new());
+        cancel4.request(); // 立即取消：worker 首轮轮询即 kill。
+        let (ctx4, _events4) = test_export_ctx(
+            &ffmpeg,
+            Some(&ffprobe),
+            &source,
+            ExportMode::FrameAccurate,
+            &cancel4,
+        );
+        let result = export_one(&ctx4, 0.0, 7.0, &target4, &overall, 0, "片段");
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&target4).unwrap(), b"keep me");
     }
 }

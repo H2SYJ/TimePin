@@ -143,9 +143,9 @@ export interface ExportProgressEvent {
   segmentIndex: number | null;
   /** 当前片段百分比 0–100；流复制瞬时完成时可能没有中间值 */
   segmentProgress: number | null;
-  /** 批次总体百分比 0–100 */
+  /** 批次总体百分比 0–100：单调不减；100% 只出现在批次收尾事件；取消时定格在真实进度 */
   overallProgress: number;
-  /** 估计剩余秒数；数据不足或已结束时为 null */
+  /** 估计剩余秒数；数据不足、取消或已结束时为 null */
   etaSeconds: number | null;
   error: string | null;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
