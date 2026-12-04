@@ -430,4 +430,3 @@ await waitFor(() => expect(screen.getByText(/video_001_好段\.mp4/)).toBeInTheD
     await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(1));
   });
 });
-
