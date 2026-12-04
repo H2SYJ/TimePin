@@ -32,6 +32,7 @@ function MarksWorkspace({ video }: { video: VideoInfo }) {
   const marks = useMemo(() => [...(entry?.marks ?? [])].sort((a, b) => a.startTime - b.startTime), [entry?.marks]);
   const {
     selectedIds, toggleSelected, toggleAll, state: exportState, runExport,
+    cancelExport, retryFailed, overwritePrompt,
   } = useSegmentExport(video, marks, duration);
 
   useEffect(() => { void load(video.id); }, [load, video.id]);
@@ -194,7 +195,8 @@ function MarksWorkspace({ video }: { video: VideoInfo }) {
             <ExportPanel
               marks={marks} duration={duration}
               selectedIds={selectedIds} onToggle={toggleSelected} onToggleAll={toggleAll}
-              state={exportState} onExport={runExport} canInteract={canEdit}
+              state={exportState} onExport={runExport} onCancel={cancelExport}
+              onRetryFailed={retryFailed} overwritePrompt={overwritePrompt} canInteract={canEdit}
             />
           ) : null}
         </section>

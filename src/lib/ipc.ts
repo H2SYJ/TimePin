@@ -14,6 +14,8 @@ import type {
   OrchestrationRequest,
   OrchestrationResult,
   EnvRebuildResult,
+  ExportBatchResult,
+  ExportProgressEvent,
   PluginEnvProgress,
   PluginInfo,
   PluginImportSource,
@@ -182,19 +184,61 @@ export const api = {
     return tauriInvoke<string>('generate_csv_markers', { marks, videoDuration });
   },
 
+  /**
+   * 批量导出片段。返回逐段结果而非路径数组：单段失败不中断整批，
+   * 失败项可从 `outcomes` 中检出后按 selection 下标重试。
+   * `selection` 为重试场景保留：传入原 marks 数组中需要导出的下标子集，
+   * 缺省导出全部有效区间。文件名按原数组下标生成，重试不变名。
+   */
   async exportSegments(
+    taskId: string,
     videoPath: string,
     marks: Mark[],
     outputDir: string,
     exportMode: ExportMode,
+    selection?: number[],
+  ): Promise<ExportBatchResult> {
+    if (!isTauri()) throw new Error('片段导出需要在 TimePin 桌面应用中运行');
+    return tauriInvoke<ExportBatchResult>('export_segments', {
+      request: {
+        taskId,
+        videoPath,
+        marks,
+        outputDir,
+        exportMode,
+        selection: selection ?? null,
+      },
+    });
+  },
+
+  /** 中途取消一批导出：kill 当前 FFmpeg、删除残缺文件并停止后续调度。幂等。 */
+  async cancelExport(taskId: string): Promise<void> {
+    if (!isTauri()) return;
+    return tauriInvoke<void>('cancel_export', { taskId });
+  },
+
+  /** 预检将覆盖的同名文件路径（导出前给用户一次确认机会）。 */
+  async checkExportOverwrites(
+    videoPath: string,
+    marks: Mark[],
+    outputDir: string,
+    selection?: number[],
   ): Promise<string[]> {
     if (!isTauri()) return [];
-    return tauriInvoke<string[]>('export_segments', {
+    return tauriInvoke<string[]>('check_export_overwrites', {
       videoPath,
       marks,
       outputDir,
-      exportMode,
+      selection: selection ?? null,
     });
+  },
+
+  /** 订阅 `export://progress` 事件；调用方按 taskId 过滤串台。 */
+  async onExportProgress(
+    handler: (event: ExportProgressEvent) => void,
+  ): Promise<UnlistenFn> {
+    if (!isTauri()) return () => {};
+    return tauriListen<ExportProgressEvent>('export://progress', (event) => handler(event.payload));
   },
 
   async getMarks(videoId: string): Promise<MarksDocument> {

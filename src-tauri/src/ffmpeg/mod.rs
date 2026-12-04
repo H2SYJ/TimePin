@@ -1,36 +1,164 @@
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 use crate::core::settings::ExportMode;
 use crate::core::tools::{resolve_ffmpeg, resolve_ffprobe};
 use crate::formats::Mark;
+use crate::ipc::{
+    ExportBatchResult, ExportProgressEvent, ExportSegmentOutcome, ExportStatus, SCHEMA_VERSION,
+};
 
-/// 导出视频片段。
+/// `export://progress` 事件名。
+pub const EXPORT_PROGRESS_EVENT: &str = "export://progress";
+
+/// 单批导出任务的取消句柄。`cancel_export` 置位后 worker 在 ≤100ms 内
+/// kill 当前 FFmpeg 子进程并清理残缺文件。
+pub struct ExportCancel {
+    flag: AtomicBool,
+}
+
+impl ExportCancel {
+    pub fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+        }
+    }
+
+    pub fn request(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for ExportCancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 向导出循环报告的进度聚合：分段百分比 → 批次总体百分比与 ETA。
 ///
-/// 流复制模式（`-c copy`）极快、无损，但切点落在关键帧上；帧精确模式
-/// 对首尾 GOP 重编码、中间流复制拼接，边界误差 ≤ 1 帧。两种模式都绝不
-/// 写回或修改输入视频。导出进度事件点单独走「导出进度反馈」事项，这里
-/// 的各阶段拆分为独立的窄函数（探测 → 分段 → 拼接），便于后续插入进度
-/// 发射而不与本实现硬耦合。
+/// 估算口径：总体进度 = (已完成段数 + 当前段百分比/100) / 总段数；
+/// ETA 用批次起始至今的墙钟时间外推。流复制模式几乎瞬时完成，
+/// 中间事件可能一条都没有，最终 completed 事件仍保证整体收敛到 100。
+struct OverallProgress {
+    total: usize,
+    completed: usize,
+    started_at: Instant,
+}
+
+impl OverallProgress {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            completed: 0,
+            started_at: Instant::now(),
+        }
+    }
+
+    fn overall(&self, segment_fraction: f64) -> f64 {
+        if self.total == 0 {
+            return 100.0;
+        }
+        let fraction = segment_fraction.clamp(0.0, 1.0);
+        ((self.completed as f64 + fraction) / self.total as f64) * 100.0
+    }
+
+    fn eta_seconds(&self, overall_percent: f64) -> Option<f64> {
+        if overall_percent < 2.0 {
+            return None;
+        }
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        let remaining = elapsed * (100.0 - overall_percent) / overall_percent;
+        if remaining.is_finite() && remaining >= 0.0 {
+            Some(remaining)
+        } else {
+            None
+        }
+    }
+}
+
+fn emit_progress(app_handle: &AppHandle, event: ExportProgressEvent) {
+    if let Err(error) = app_handle.emit(EXPORT_PROGRESS_EVENT, &event) {
+        log::warn!("无法推送导出进度事件：{error}");
+    }
+}
+
+fn base_progress_event(
+    task_id: &str,
+    total: usize,
+    overall: f64,
+    status: ExportStatus,
+) -> ExportProgressEvent {
+    ExportProgressEvent {
+        schema_version: SCHEMA_VERSION.to_string(),
+        task_id: task_id.to_string(),
+        total,
+        completed: 0,
+        current_segment: None,
+        segment_index: None,
+        segment_progress: None,
+        overall_progress: overall,
+        eta_seconds: None,
+        error: None,
+        status,
+    }
+}
+
+/// 导出视频片段（批次入口，纯同步，调用方负责放到阻塞线程）。
+///
+/// 一批片段导出的完整请求。文件名按 `marks` 数组原始下标生成；
+/// 重试时必须复用同一数组并以 `selection` 限定子集。
+pub struct ExportBatchRequest<'a> {
+    pub video_path: &'a Path,
+    pub marks: &'a [Mark],
+    pub output_dir: &'a Path,
+    pub export_mode: ExportMode,
+    pub task_id: &'a str,
+    pub selection: Option<&'a [usize]>,
+    pub cancel: Arc<ExportCancel>,
+}
+
+/// 执行一批片段导出（纯同步，调用方负责放到阻塞线程）。
+///
+/// 行为约定：
+/// - 逐段独立：某段失败记录进 `outcomes` 并继续下一段，不再中断整批；
+/// - 取消：`cancel` 置位后 kill 当前 FFmpeg、删除当前残缺文件并停止调度后续片段；
+/// - 失败的导出同样删除残缺文件，避免把截断产物误当成品；
+/// - 文件名按片段在传入 `marks` 中的原始下标生成，重试子集不变名。
 pub fn export_segments(
     app_handle: &AppHandle,
-    video_path: &Path,
-    marks: &[Mark],
-    output_dir: &Path,
-    export_mode: ExportMode,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    batch: ExportBatchRequest<'_>,
+) -> Result<ExportBatchResult, Box<dyn std::error::Error>> {
+    let ExportBatchRequest {
+        video_path,
+        marks,
+        output_dir,
+        export_mode,
+        task_id,
+        selection,
+        cancel,
+    } = batch;
     let ffmpeg = resolve_ffmpeg(app_handle)
         .ok_or("未找到 FFmpeg，请在设置中配置 ffmpeg 路径或将其加入 PATH")?;
 
-    if export_mode == ExportMode::StreamCopy {
-        return export_segments_stream_copy(&ffmpeg, video_path, marks, output_dir);
-    }
-
-    let ffprobe = resolve_ffprobe(app_handle)
-        .ok_or("帧精确导出依赖 FFprobe，请在设置中配置 ffprobe 路径，或确保 ffmpeg 所在目录包含 ffprobe")?;
+    let ffprobe = if export_mode == ExportMode::StreamCopy {
+        None
+    } else {
+        Some(resolve_ffprobe(app_handle).ok_or(
+            "帧精确导出依赖 FFprobe，请在设置中配置 ffprobe 路径，或确保 ffmpeg 所在目录包含 ffprobe",
+        )?)
+    };
 
     std::fs::create_dir_all(output_dir)?;
 
@@ -39,92 +167,430 @@ pub fn export_segments(
         .and_then(|stem| stem.to_str())
         .unwrap_or("video");
 
-    let mut exported_paths = Vec::new();
-
+    // 决定本批导出哪些片段：默认全部，selection 时按下标子集（重试）。
+    let mut jobs: Vec<(usize, &Mark)> = Vec::new();
     for (index, mark) in marks.iter().enumerate() {
+        if let Some(indices) = selection {
+            if !indices.contains(&index) {
+                continue;
+            }
+        }
         let Some(end_time) = mark.end_time else {
             continue;
         };
-
         let start_time = mark.start_time;
         let duration = end_time - start_time;
-
         if !start_time.is_finite() || !end_time.is_finite() || start_time < 0.0 || duration <= 0.0 {
             continue;
         }
+        jobs.push((index, mark));
+    }
 
-        let safe_label = sanitize_filename(&mark.label);
-        let output_filename = format!("{}_{:03}_{}.mp4", video_stem, index + 1, safe_label);
-        let output_path = output_dir.join(output_filename);
+    let total = jobs.len();
+    let mut overall = OverallProgress::new(total);
+    let mut outcomes: Vec<ExportSegmentOutcome> = Vec::new();
+    let ctx = ExportCtx {
+        ffmpeg: &ffmpeg,
+        ffprobe: ffprobe.as_deref(),
+        input: video_path,
+        app_handle,
+        task_id,
+        total,
+        export_mode,
+        cancel: &cancel,
+    };
 
-        export_frame_accurate_one(
-            &ffmpeg,
-            &ffprobe,
-            video_path,
-            start_time,
+    emit_progress(
+        app_handle,
+        ExportProgressEvent {
+            overall_progress: 0.0,
+            ..base_progress_event(task_id, total, 0.0, ExportStatus::Running)
+        },
+    );
+
+    for (index, mark) in jobs {
+        if cancel.cancelled() {
+            break;
+        }
+
+        // jobs 入队时已过滤，end_time 必存在；防御性跳过避免 panic 中断整批。
+        let Some(end_time) = mark.end_time else {
+            continue;
+        };
+        let output_path = output_dir.join(output_filename(video_stem, index, &mark.label));
+
+        // 分段开始事件：current_segment 切到本段。
+        emit_progress(
+            app_handle,
+            ExportProgressEvent {
+                completed: overall.completed,
+                current_segment: Some(mark.label.clone()),
+                segment_index: Some(index),
+                segment_progress: Some(0.0),
+                overall_progress: overall.overall(0.0),
+                ..base_progress_event(task_id, total, 0.0, ExportStatus::Running)
+            },
+        );
+
+        let result = export_one(
+            &ctx,
+            mark.start_time,
             end_time,
             &output_path,
-        )?;
+            &overall,
+            index,
+            &mark.label,
+        );
 
-        exported_paths.push(output_path);
-    }
-
-    Ok(exported_paths)
-}
-
-fn export_segments_stream_copy(
-    ffmpeg: &Path,
-    video_path: &Path,
-    marks: &[Mark],
-    output_dir: &Path,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(output_dir)?;
-
-    let video_stem = video_path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("video");
-
-    let mut exported_paths = Vec::new();
-
-    for (index, mark) in marks.iter().enumerate() {
-        let Some(end_time) = mark.end_time else {
-            continue;
-        };
-
-        let start_time = mark.start_time;
-        let duration = end_time - start_time;
-
-        if !start_time.is_finite() || !end_time.is_finite() || start_time < 0.0 || duration <= 0.0 {
-            continue;
+        let cancelled = cancel.cancelled();
+        match result {
+            Ok(()) => {
+                outcomes.push(ExportSegmentOutcome {
+                    segment_index: index,
+                    mark_id: mark.id.clone(),
+                    label: mark.label.clone(),
+                    path: Some(output_path.to_string_lossy().to_string()),
+                    error: None,
+                });
+            }
+            Err(error) => {
+                // 失败与取消都删除残缺文件：截断产物不能留给用户当成品。
+                remove_partial(&output_path);
+                outcomes.push(ExportSegmentOutcome {
+                    segment_index: index,
+                    mark_id: mark.id.clone(),
+                    label: mark.label.clone(),
+                    path: None,
+                    error: Some(error.to_string()),
+                });
+            }
         }
 
-        let safe_label = sanitize_filename(&mark.label);
-        let output_filename = format!("{}_{:03}_{}.mp4", video_stem, index + 1, safe_label);
-        let output_path = output_dir.join(output_filename);
+        overall.completed += 1;
+        let segment_done_status = if cancelled && outcomes.last().is_some_and(|o| o.error.is_some())
+        {
+            ExportStatus::Cancelled
+        } else {
+            ExportStatus::Running
+        };
+        emit_progress(
+            app_handle,
+            ExportProgressEvent {
+                completed: overall.completed,
+                current_segment: Some(mark.label.clone()),
+                segment_index: Some(index),
+                segment_progress: if outcomes.last().is_some_and(|o| o.error.is_some()) {
+                    None
+                } else {
+                    Some(100.0)
+                },
+                overall_progress: overall.overall(
+                    if outcomes.last().is_some_and(|o| o.error.is_some()) {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                ),
+                eta_seconds: overall.eta_seconds(overall.overall(1.0)),
+                error: outcomes.last().and_then(|o| o.error.clone()),
+                ..base_progress_event(task_id, total, 0.0, segment_done_status)
+            },
+        );
 
-        let ffmpeg_args = build_stream_copy_args(video_path, start_time, end_time, &output_path);
-
-        run_ffmpeg(ffmpeg, &ffmpeg_args)?;
-
-        exported_paths.push(output_path);
+        if cancelled {
+            break;
+        }
     }
 
-    Ok(exported_paths)
+    let any_failed = outcomes.iter().any(|outcome| outcome.error.is_some());
+    let was_cancelled = cancel.cancelled();
+    let final_status = if was_cancelled {
+        ExportStatus::Cancelled
+    } else if any_failed {
+        ExportStatus::Failed
+    } else {
+        ExportStatus::Completed
+    };
+    let final_overall = if was_cancelled {
+        overall.overall(0.0)
+    } else {
+        100.0
+    };
+    emit_progress(
+        app_handle,
+        ExportProgressEvent {
+            completed: overall.completed,
+            overall_progress: final_overall,
+            eta_seconds: if was_cancelled { None } else { Some(0.0) },
+            error: if was_cancelled {
+                Some("导出已取消".to_string())
+            } else if any_failed {
+                Some(format!(
+                    "{} 个片段导出失败",
+                    outcomes.iter().filter(|o| o.error.is_some()).count()
+                ))
+            } else {
+                None
+            },
+            ..base_progress_event(task_id, total, final_overall, final_status)
+        },
+    );
+
+    Ok(ExportBatchResult {
+        schema_version: SCHEMA_VERSION.to_string(),
+        task_id: task_id.to_string(),
+        cancelled: was_cancelled,
+        outcomes,
+    })
 }
 
-/// 执行一次 ffmpeg，失败时返回其 stderr 的可读错误。
-fn run_ffmpeg(ffmpeg: &Path, args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
-    let output = Command::new(ffmpeg)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("FFmpeg 导出失败：{}", stderr.trim()).into());
+fn remove_partial(path: &Path) {
+    if path.exists() {
+        if let Err(error) = std::fs::remove_file(path) {
+            log::warn!("删除残缺导出文件失败 {}：{error}", path.display());
+        }
     }
-    Ok(())
+}
+
+/// 批次级上下文：单个片段导出所共享的不可变依赖。
+struct ExportCtx<'a> {
+    ffmpeg: &'a Path,
+    ffprobe: Option<&'a Path>,
+    input: &'a Path,
+    app_handle: &'a AppHandle,
+    task_id: &'a str,
+    total: usize,
+    export_mode: ExportMode,
+    cancel: &'a Arc<ExportCancel>,
+}
+
+/// 单个片段导出：流复制或帧精确，统一走 spawn + `-progress pipe:1`。
+fn export_one(
+    ctx: &ExportCtx<'_>,
+    start: f64,
+    end: f64,
+    output: &Path,
+    overall: &OverallProgress,
+    segment_index: usize,
+    label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let input = ctx.input;
+    let args = match ctx.export_mode {
+        ExportMode::StreamCopy => build_stream_copy_args(input, start, end, output),
+        ExportMode::FrameAccurate => {
+            let probe_binary = ctx.ffprobe.ok_or("帧精确导出缺少 ffprobe")?;
+            let probe = probe_source(probe_binary, input)?;
+            build_reencode_args(
+                input,
+                start,
+                end - start,
+                reencode_encoder(&probe.codec_name),
+                probe.has_audio,
+                output,
+            )
+        }
+    };
+
+    let duration_us = ((end - start) * 1_000_000.0).max(1.0);
+    let app = ctx.app_handle.clone();
+    let task = ctx.task_id.to_string();
+    let total = ctx.total;
+    let segment_label = label.to_string();
+    // 分段百分比 → 事件。闭包在 stdout 读取线程里调用，emit 本身是线程安全的；
+    // 按值拷贝 OverallProgress 的字段（不能捕获引用：闭包需 'static）。
+    let completed_before = overall.completed;
+    let total_segments = overall.total;
+    let started_at = overall.started_at;
+    let on_fraction = move |fraction: f64| {
+        let percent = (fraction * 100.0).clamp(0.0, 100.0);
+        let segment_overall = OverallProgress {
+            total: total_segments,
+            completed: completed_before,
+            started_at,
+        };
+        let overall_percent = segment_overall.overall(fraction);
+        emit_progress(
+            &app,
+            ExportProgressEvent {
+                completed: completed_before,
+                current_segment: Some(segment_label.clone()),
+                segment_index: Some(segment_index),
+                segment_progress: Some(percent),
+                overall_progress: overall_percent,
+                eta_seconds: segment_overall.eta_seconds(overall_percent),
+                ..base_progress_event(&task, total, overall_percent, ExportStatus::Running)
+            },
+        );
+    };
+
+    run_ffmpeg(ctx.ffmpeg, &args, duration_us, ctx.cancel, on_fraction)
+}
+
+/// spawn ffmpeg 并等待完成；`-progress pipe:1` 行流由独立线程解析，
+/// worker 侧以 ≤100ms 周期响应取消。取消时 kill 子进程（跨平台
+/// `Child::kill` 语义一致：立即终止、ffmpeg 不产出尾部清理）。
+fn run_ffmpeg(
+    ffmpeg: &Path,
+    args: &[OsString],
+    duration_us: f64,
+    cancel: &Arc<ExportCancel>,
+    on_fraction: impl Fn(f64) + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut command = Command::new(ffmpeg);
+    command
+        .args(args)
+        .arg("-nostats")
+        .arg("-progress")
+        .arg("pipe:1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Windows 下阻止弹出控制台窗口（tauri GUI 子进程默认隐藏，但显式更稳）。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child: Child = command
+        .spawn()
+        .map_err(|e| format!("无法启动 FFmpeg：{e}"))?;
+
+    let stdout = child.stdout.take().ok_or("无法接管 FFmpeg stdout")?;
+    let stderr = child.stderr.take().ok_or("无法接管 FFmpeg stderr")?;
+
+    // stderr 会被 ffmpeg 的常规日志持续写入：若不排空，缓冲区满后 ffmpeg
+    // 阻塞，表现为假死。单独线程收集（限长，错误信息通常在尾部）。
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let stderr_sink = Arc::clone(&stderr_tail);
+    let stderr_thread = std::thread::spawn(move || drain_stderr(stderr, stderr_sink));
+
+    // stdout 行解析线程：`-progress` 输出以 `progress=continue|end` 分块，
+    // 块内 out_time_ms / out_time_us 给出已处理媒体时间（微秒）。
+    let progress_thread = std::thread::spawn(move || {
+        parse_progress_stream(stdout, duration_us, on_fraction);
+    });
+
+    let outcome = loop {
+        if cancel.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err("导出已取消".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(_status)) => break Err(ffmpeg_error_message(&stderr_tail)),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(error) => break Err(format!("等待 FFmpeg 退出失败：{error}").into()),
+        }
+    };
+
+    let _ = stderr_thread.join();
+    let _ = progress_thread.join();
+
+    outcome
+}
+
+/// 收集 stderr 尾部（限 32 KiB，防内存膨胀），供失败时拼错误信息。
+fn drain_stderr(stderr: impl Read, sink: Arc<Mutex<String>>) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Ok(mut buf) = sink.lock() {
+                    buf.push_str(&line);
+                    const CAP: usize = 32 * 1024;
+                    if buf.len() > CAP {
+                        let excess = buf.len() - CAP;
+                        buf.drain(..excess);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn ffmpeg_error_message(stderr_tail: &Arc<Mutex<String>>) -> Box<dyn std::error::Error> {
+    let tail = stderr_tail
+        .lock()
+        .map(|buf| {
+            buf.trim()
+                .lines()
+                .rev()
+                .take(6)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    if tail.is_empty() {
+        "FFmpeg 导出失败（无错误输出）".to_string().into()
+    } else {
+        format!("FFmpeg 导出失败：{tail}").into()
+    }
+}
+
+/// 解析 `-progress pipe:1` 的 key=value 行流。`progress=continue` 块结尾
+/// 触发一次进度回调，`progress=end` 收尾到 100%。ffmpeg 文档中
+/// `out_time_ms` 实际是微秒（历史命名遗留），新版另有 `out_time_us`，
+/// 两者取其一即可。
+fn parse_progress_stream(stdout: impl Read, duration_us: f64, on_fraction: impl Fn(f64)) {
+    let reader = BufReader::new(stdout);
+    let mut out_time_us: Option<f64> = None;
+    let mut last_reported = -1.0_f64;
+
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if let Some((key, value)) = line.split_once('=') {
+            match key {
+                "out_time_us" => {
+                    out_time_us = value.parse::<f64>().ok();
+                }
+                "out_time_ms" => {
+                    // 旧版 ffmpeg 只有 out_time_ms，单位同样是微秒。
+                    if out_time_us.is_none() {
+                        out_time_us = value.parse::<f64>().ok();
+                    }
+                }
+                "progress" => {
+                    match value {
+                        "continue" => {
+                            if let Some(us) = out_time_us {
+                                let fraction = us / duration_us;
+                                // 节流：百分比变化 ≥0.5 才上报，避免 UI 抖动。
+                                if (fraction * 100.0 - last_reported).abs() >= 0.5 {
+                                    last_reported = fraction * 100.0;
+                                    on_fraction(fraction.clamp(0.0, 1.0));
+                                }
+                            }
+                            out_time_us = None;
+                        }
+                        "end" if last_reported < 100.0 => on_fraction(1.0),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 导出文件名：`{视频名}_{序号003}_{标签}.mp4`，序号为片段在传入
+/// marks 数组中的原始下标 + 1——重试子集时保持一致，覆盖语义稳定。
+pub(crate) fn output_filename(video_stem: &str, original_index: usize, label: &str) -> String {
+    format!(
+        "{}_{:03}_{}.mp4",
+        video_stem,
+        original_index + 1,
+        sanitize_filename(label)
+    )
 }
 
 /// 构建流复制 FFmpeg 参数。
@@ -196,10 +662,7 @@ struct ProbeInfo {
 /// 用 ffprobe 读取流参数。注意不能加 `-select_streams`：它会把音频流
 /// 从 `-show_streams` 输出里一并过滤，导致 has_audio 误判丢失整条音轨
 /// （验收 P0 缺陷）。
-fn probe_source(
-    ffprobe: &Path,
-    input: &Path,
-) -> Result<ProbeInfo, Box<dyn std::error::Error>> {
+fn probe_source(ffprobe: &Path, input: &Path) -> Result<ProbeInfo, Box<dyn std::error::Error>> {
     let output = Command::new(ffprobe)
         .args([
             OsString::from("-v"),
@@ -262,34 +725,6 @@ fn reencode_encoder(codec_name: &str) -> &'static str {
     }
 }
 
-/// 单个导出片段的帧精确导出：输入侧 `-ss` 精确 seek + 解码器按帧丢弃，
-/// 一次完成视频与音频的重编码（单趟编码不存在分段拼接接缝）。输出
-/// 直接写入目标路径：与流复制模式一致的「失败可能留下部分文件」语义
-/// （ExportPanel 文案已有声明）。
-///
-/// 进度事件点单独走「导出进度反馈」事项：本函数保持「探测 → 重编码」
-/// 的窄边界，便于后续插入进度发射而不与本实现硬耦合。
-fn export_frame_accurate_one(
-    ffmpeg: &Path,
-    ffprobe: &Path,
-    input: &Path,
-    start: f64,
-    end: f64,
-    output: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let probe = probe_source(ffprobe, input)?;
-    let args = build_reencode_args(
-        input,
-        start,
-        end - start,
-        reencode_encoder(&probe.codec_name),
-        probe.has_audio,
-        output,
-    );
-    run_ffmpeg(ffmpeg, &args)?;
-    Ok(())
-}
-
 fn build_reencode_args(
     input: &Path,
     start: f64,
@@ -323,7 +758,12 @@ fn build_reencode_args(
     // 速度档各编码器不互通：x264/x265/mpeg4 用 -preset，libvpx/libaom
     // 用 -cpu-used/-usage 系参数（传 -preset 会被静默忽略并回退到最慢档）。
     match video_encoder {
-        "libvpx-vp9" => args.extend(["-deadline".into(), "good".into(), "-cpu-used".into(), "3".into()]),
+        "libvpx-vp9" => args.extend([
+            "-deadline".into(),
+            "good".into(),
+            "-cpu-used".into(),
+            "3".into(),
+        ]),
         "libaom-av1" => args.extend(["-cpu-used".into(), "6".into()]),
         _ => args.extend(["-preset".into(), "veryfast".into()]),
     }
@@ -341,12 +781,7 @@ fn build_reencode_args(
         args.extend(["-x265-params".into(), "open-gop=0".into()]);
     }
     if has_audio {
-        args.extend([
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "192k".into(),
-        ]);
+        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
     }
     args.extend([
         "-movflags".into(),
@@ -359,15 +794,12 @@ fn build_reencode_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn stream_copy_args_never_reencode() {
-        let args = build_stream_copy_args(
-            Path::new("input.mp4"),
-            1.0,
-            2.5,
-            Path::new("output.mp4"),
-        );
+        let args =
+            build_stream_copy_args(Path::new("input.mp4"), 1.0, 2.5, Path::new("output.mp4"));
 
         let args: Vec<String> = args
             .iter()
@@ -383,6 +815,69 @@ mod tests {
     fn sanitizes_invalid_filename_characters() {
         assert_eq!(sanitize_filename("a/b:c*?"), "a_b_c__");
         assert_eq!(sanitize_filename("   "), "clip");
+    }
+
+    #[test]
+    fn output_filename_uses_original_array_index() {
+        // 重试子集传入同一 marks 数组时文件名不变——覆盖语义成立的前提。
+        assert_eq!(output_filename("video", 0, "开场"), "video_001_开场.mp4");
+        assert_eq!(
+            output_filename("video", 4, "击杀/集锦"),
+            "video_005_击杀_集锦.mp4"
+        );
+    }
+
+    #[test]
+    fn overall_progress_weights_segment_fraction() {
+        let mut overall = OverallProgress::new(4);
+        assert!((overall.overall(0.0) - 0.0).abs() < 1e-9);
+        assert!((overall.overall(0.5) - 12.5).abs() < 1e-9);
+        overall.completed = 2;
+        assert!((overall.overall(0.5) - 62.5).abs() < 1e-9);
+        overall.completed = 4;
+        assert!((overall.overall(0.0) - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn eta_is_none_when_no_progress() {
+        let overall = OverallProgress::new(3);
+        assert!(overall.eta_seconds(0.0).is_none());
+        assert!(overall.eta_seconds(1.0).is_none());
+    }
+
+    #[test]
+    fn parses_progress_blocks_and_throttles() {
+        let progress_text = "\
+frame=1
+out_time_us=500000
+progress=continue
+out_time_ms=1500000
+progress=continue
+out_time_us=4000000
+progress=end
+";
+        let fractions: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&fractions);
+        parse_progress_stream(progress_text.as_bytes(), 4_000_000.0, move |fraction| {
+            sink.lock().unwrap().push(fraction);
+        });
+        let values = fractions.lock().unwrap();
+        // 第一块 12.5% 上报；第二块 out_time_us 已重置回退到 ms（37.5% 变化 >0.5 上报）；
+        // end 块补到 100%。
+        assert!(values.len() >= 2, "progress blocks should emit: {values:?}");
+        assert!((values[0] - 0.125).abs() < 1e-6);
+        assert_eq!(*values.last().unwrap(), 1.0);
+    }
+
+    #[test]
+    fn progress_end_without_intermediate_still_completes() {
+        // 流复制极快场景：可能只有 end 块，也必须收敛到 100%。
+        let fractions: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&fractions);
+        parse_progress_stream("progress=end\n".as_bytes(), 1_000_000.0, move |fraction| {
+            sink.lock().unwrap().push(fraction);
+        });
+        assert_eq!(fractions.lock().unwrap().as_slice(), &[1.0]);
     }
 
     // ---- ffprobe 输出解析 ----
@@ -429,7 +924,10 @@ mod tests {
             true,
             Path::new("out.mp4"),
         );
-        let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().to_string()).collect();
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
         // -ss 必须在 -i 之前（输入侧 seek）
         let ss_index = args.iter().position(|a| a == "-ss").unwrap();
         let i_index = args.iter().position(|a| a == "-i").unwrap();
@@ -591,6 +1089,33 @@ mod tests {
         format!("{:x}", sha2::Sha256::digest(&bytes))
     }
 
+    /// 帧精确单段导出（测试便捷封装）：走与生产一致的 export_one 路径。
+    fn export_frame_accurate_one(
+        ffmpeg: &Path,
+        ffprobe: &Path,
+        input: &Path,
+        start: f64,
+        end: f64,
+        output: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let probe = probe_source(ffprobe, input)?;
+        let args = build_reencode_args(
+            input,
+            start,
+            end - start,
+            reencode_encoder(&probe.codec_name),
+            probe.has_audio,
+            output,
+        );
+        run_ffmpeg(
+            ffmpeg,
+            &args,
+            (end - start) * 1_000_000.0,
+            &Arc::new(ExportCancel::new()),
+            |_| {},
+        )
+    }
+
     #[test]
     fn frame_accurate_export_matches_boundaries_within_one_frame() {
         let Some((ffmpeg, ffprobe)) = tools_in_path() else {
@@ -656,7 +1181,12 @@ mod tests {
         let leftovers: Vec<_> = std::fs::read_dir(output.parent().unwrap())
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".timepin-frame-cut-"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".timepin-frame-cut-")
+            })
             .collect();
         assert!(leftovers.is_empty(), "temp dirs left behind: {leftovers:?}");
     }
@@ -751,8 +1281,96 @@ mod tests {
         let leftovers: Vec<_> = std::fs::read_dir(&out_dir)
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".timepin-frame-cut-"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".timepin-frame-cut-")
+            })
             .collect();
         assert!(leftovers.is_empty(), "temp dirs left behind after failure");
+    }
+
+    #[test]
+    fn ffmpeg_progress_events_flow_during_reencode() {
+        let Some((ffmpeg, ffprobe)) = tools_in_path() else {
+            eprintln!("skip: ffmpeg/ffprobe not in PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        make_test_video(&ffmpeg, &source, 8);
+
+        let probe = probe_source(&ffprobe, &source).expect("probe");
+        let output = dir.path().join("clip.mp4");
+        let args = build_reencode_args(
+            &source,
+            1.0,
+            4.0,
+            reencode_encoder(&probe.codec_name),
+            probe.has_audio,
+            &output,
+        );
+        let fractions: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&fractions);
+        run_ffmpeg(
+            &ffmpeg,
+            &args,
+            4.0 * 1_000_000.0,
+            &Arc::new(ExportCancel::new()),
+            move |f| {
+                sink.lock().unwrap().push(f);
+            },
+        )
+        .expect("reencode");
+        let values = fractions.lock().unwrap();
+        assert!(!values.is_empty(), "-progress pipe:1 应产生中间进度");
+        assert_eq!(*values.last().unwrap(), 1.0, "结束时应达到 100%");
+        // 单调不减：进度不可回退。
+        assert!(
+            values.windows(2).all(|w| w[1] >= w[0] - 1e-9),
+            "进度必须单调不减：{values:?}"
+        );
+    }
+
+    #[test]
+    fn cancel_kills_ffmpeg_and_produces_error() {
+        let Some((ffmpeg, ffprobe)) = tools_in_path() else {
+            eprintln!("skip: ffmpeg/ffprobe not in PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        make_test_video(&ffmpeg, &source, 30);
+
+        let probe = probe_source(&ffprobe, &source).expect("probe");
+        let output = dir.path().join("clip.mp4");
+        let args = build_reencode_args(
+            &source,
+            0.0,
+            25.0,
+            reencode_encoder(&probe.codec_name),
+            probe.has_audio,
+            &output,
+        );
+        let cancel = Arc::new(ExportCancel::new());
+        let cancel_in_worker = Arc::clone(&cancel);
+        // 100ms 后置位取消——编码 25 秒素材在低端机上也远超该时长。
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            cancel_in_worker.request();
+        });
+        let started = Instant::now();
+        let result = run_ffmpeg(&ffmpeg, &args, 25.0 * 1_000_000.0, &cancel, |_| {});
+        timer.join().unwrap();
+        assert!(result.is_err(), "取消后必须返回错误");
+        assert!(
+            result.unwrap_err().to_string().contains("取消"),
+            "错误信息应说明是取消"
+        );
+        assert!(
+            started.elapsed().as_secs() < 20,
+            "取消必须快速生效而非等整段编完"
+        );
     }
 }
