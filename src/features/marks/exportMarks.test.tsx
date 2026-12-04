@@ -4,7 +4,7 @@ import { api, isTauri } from '@/lib/ipc';
 import { useAppStore } from '@/stores/app';
 import { useMarksStore } from '@/stores/marks';
 import { useUpdateStore } from '@/stores/updater';
-import type { Mark, MarksDocument, VideoInfo } from '@/types';
+import type { ExportBatchResult, ExportProgressEvent, Mark, MarksDocument, VideoInfo } from '@/types';
 import { exportableMarks, isExportableInterval, validSelectedIds } from './exportMarks';
 import { MarksPage } from './MarksPage';
 
@@ -57,6 +57,18 @@ function seedMarks(marks: Mark[]) {
   vi.mocked(api.getMarks).mockResolvedValueOnce(document(video.id, marks));
 }
 
+
+function batchResult(taskId: string, batchMarks: Mark[], overrides: Partial<Record<number, Partial<{ path: string | null; error: string | null }>>> = {}, cancelled = false): ExportBatchResult {
+  return {
+    schemaVersion: '1.0.0', taskId, cancelled,
+    outcomes: batchMarks.map((mark, index) => ({
+      segmentIndex: index, markId: mark.id, label: mark.label,
+      path: `C:/out/${mark.id}.mp4`, error: null,
+      ...(overrides[index] ?? {}),
+    })),
+  };
+}
+
 function exportButton() {
   // The button keeps a stable aria-label while its visible text shows busy state.
   return screen.getByRole('button', { name: '导出所选区间' });
@@ -80,7 +92,16 @@ beforeEach(() => {
   vi.spyOn(api, 'getMarks').mockImplementation(async (id) => document(id));
   vi.spyOn(api, 'saveMarks').mockImplementation(async (id, marks) => document(id, marks));
   vi.spyOn(api, 'pickDirectory').mockResolvedValue('C:/out');
-  vi.spyOn(api, 'exportSegments').mockResolvedValue(['C:/out/a.mp4', 'C:/out/b.mp4']);
+  vi.spyOn(api, 'exportSegments').mockImplementation(async (_taskId, _videoPath, batchMarks) => ({
+    schemaVersion: '1.0.0', taskId: _taskId, cancelled: false,
+    outcomes: batchMarks.map((mark, index) => ({
+      segmentIndex: index, markId: mark.id, label: mark.label,
+      path: `C:/out/${mark.id}.mp4`, error: null,
+    })),
+  }));
+  vi.spyOn(api, 'cancelExport').mockResolvedValue(undefined);
+  vi.spyOn(api, 'checkExportOverwrites').mockResolvedValue([]);
+  vi.spyOn(api, 'onExportProgress').mockResolvedValue(() => {});
 });
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -141,16 +162,16 @@ describe('segment export panel', () => {
     expect(api.pickDirectory).toHaveBeenCalledWith('选择导出目录');
     await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(1));
     const call = vi.mocked(api.exportSegments).mock.calls[0]!;
-    expect(call[0]).toBe(video.path);
-    expect(call[2]).toBe('C:/out');
-    expect(call[3]).toBe('streamCopy');
-    expect(call[1]).toHaveLength(1);
-    expect(call[1][0]).toMatchObject({ id: 'good', startTime: 10, endTime: 20, confidence: 0.5, sourcePlugin: 'test', thumbnailPath: 'ev.png', metadata: { key: 'value' } });
+    expect(call[0]).toBeTruthy(); // taskId
+    expect(call[1]).toBe(video.path);
+    expect(call[3]).toBe('C:/out');
+    expect(call[4]).toBe('streamCopy');
+    expect(call[2]).toHaveLength(1);
+    expect(call[2][0]).toMatchObject({ id: 'good', startTime: 10, endTime: 20, confidence: 0.5, sourcePlugin: 'test', thumbnailPath: 'ev.png', metadata: { key: 'value' } });
 
     // Actual returned paths shown; selection retained after success.
     expect(await screen.findByText('导出完成')).toBeInTheDocument();
-    expect(screen.getByText('· C:/out/a.mp4')).toBeInTheDocument();
-    expect(screen.getByText('· C:/out/b.mp4')).toBeInTheDocument();
+    expect(screen.getByText('· C:/out/good.mp4')).toBeInTheDocument();
     expect(checkbox).toBeChecked();
   });
 
@@ -164,12 +185,12 @@ describe('segment export panel', () => {
     fireEvent.click(exportButton());
     // 帧精确模式后端已支持：请求应携带 frameAccurate 直达后端。
     await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(api.exportSegments).mock.calls[0]![3]).toBe('frameAccurate');
+    expect(vi.mocked(api.exportSegments).mock.calls[0]![4]).toBe('frameAccurate');
 
     act(() => { useAppStore.setState({ settings: { ...defaults, defaultExportMode: 'streamCopy' } }); });
     fireEvent.click(exportButton());
     await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(api.exportSegments).mock.calls[1]![3]).toBe('streamCopy');
+    expect(vi.mocked(api.exportSegments).mock.calls[1]![4]).toBe('streamCopy');
   });
 
   it('drops deleted marks and resets stale state across video switches', async () => {
@@ -221,7 +242,7 @@ describe('segment export panel', () => {
   it('prevents duplicate submissions while the picker is pending and during export', async () => {
     const picker = deferred<string | null>();
     vi.mocked(api.pickDirectory).mockImplementationOnce(() => picker.promise);
-    const exporting = deferred<string[]>();
+    const exporting = deferred<ExportBatchResult>();
     vi.mocked(api.exportSegments).mockImplementationOnce(() => exporting.promise);
     seedMarks([interval('a', 1, 2, '锁')]);
     render(<MarksPage />);
@@ -236,16 +257,16 @@ describe('segment export panel', () => {
     await act(async () => { picker.resolve('C:/out'); });
     await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(1));
     // In-flight export: still busy, second click must not invoke again.
-    expect(screen.getAllByText('正在导出片段…').length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/^正在导出片段…/).length).toBeGreaterThan(0);
     fireEvent.click(exportButton());
     expect(api.exportSegments).toHaveBeenCalledTimes(1);
-    await act(async () => { exporting.resolve([]); });
+    await act(async () => { exporting.resolve(batchResult('t1', [interval('a', 1, 2, '锁')])); });
     await waitFor(() => expect(exportButton()).not.toBeDisabled());
     expect(api.exportSegments).toHaveBeenCalledTimes(1);
   });
 
   it('holds the updater export token during IPC and releases it after unmount', async () => {
-    const exporting = deferred<string[]>();
+    const exporting = deferred<ExportBatchResult>();
     vi.mocked(api.exportSegments).mockImplementationOnce(() => exporting.promise);
     seedMarks([interval('a', 1, 2, '令牌')]);
     const view = render(<MarksPage />);
@@ -257,14 +278,14 @@ describe('segment export panel', () => {
     // Token taken before the real IPC and held while export runs.
     expect(useUpdateStore.getState().busyWorkKinds).toContain('export');
     view.unmount();
-    await act(async () => { exporting.resolve(['C:/out/late.mp4']); });
+    await act(async () => { exporting.resolve(batchResult('t1', [interval('a', 1, 2, '令牌')])); });
     // Released even though the component is gone.
     expect(useUpdateStore.getState().busyWorkKinds).not.toContain('export');
     expect(useUpdateStore.getState().workTokens).toHaveLength(0);
   });
 
   it('suppresses stale export completion after switching to another video', async () => {
-    const exporting = deferred<string[]>();
+    const exporting = deferred<ExportBatchResult>();
     vi.mocked(api.exportSegments).mockImplementationOnce(() => exporting.promise);
     seedMarks([interval('a', 1, 2, '旧视频区间')]);
     const second: VideoInfo = { ...video, id: `${video.id}-b`, name: '新视频.mp4', path: 'C:/new.mp4' };
@@ -281,7 +302,7 @@ describe('segment export panel', () => {
     video = second;
     await loaded();
     readyPlayer();
-    await act(async () => { exporting.resolve(['C:/out/old.mp4']); });
+    await act(async () => { exporting.resolve(batchResult('t1', [interval('a', 1, 2, '旧视频区间')])); });
     expect(screen.queryByText('导出完成')).not.toBeInTheDocument();
     expect(screen.queryByText('· C:/out/old.mp4')).not.toBeInTheDocument();
     expect(useUpdateStore.getState().busyWorkKinds).not.toContain('export');
@@ -300,5 +321,112 @@ describe('segment export panel', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/需要在 TimePin 桌面应用中运行/);
     expect(api.exportSegments).not.toHaveBeenCalled();
     expect(api.pickDirectory).not.toHaveBeenCalled();
+  });
+
+  it('renders live per-segment progress from export events and ignores foreign task ids', async () => {
+    let handler: ((event: ExportProgressEvent) => void) | null = null;
+    vi.mocked(api.onExportProgress).mockImplementation(async (fn) => { handler = fn; return () => {}; });
+    const exporting = deferred<ExportBatchResult>();
+    vi.mocked(api.exportSegments).mockImplementationOnce(() => exporting.promise);
+    seedMarks([interval('a', 1, 2, '第一段'), interval('b', 3, 4, '第二段')]);
+    render(<MarksPage />);
+    await loaded();
+    readyPlayer();
+    fireEvent.click(screen.getByRole('checkbox', { name: '导出 第一段' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: '导出 第二段' }));
+    fireEvent.click(exportButton());
+    await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(1));
+    const taskId = vi.mocked(api.exportSegments).mock.calls[0]![0];
+    expect(handler).toBeTruthy();
+
+    // Foreign task id must not move the UI (acceptance: no cross-talk).
+    act(() => {
+      handler!({ schemaVersion: '1.0.0', taskId: 'other-task', total: 2, completed: 0, currentSegment: 'x', segmentIndex: 0, segmentProgress: 90, overallProgress: 45, etaSeconds: 5, status: 'running', error: null });
+    });
+    expect(screen.getByRole('progressbar', { name: '总体导出进度' })).toHaveAttribute('aria-valuenow', '0');
+
+    act(() => {
+      handler!({ schemaVersion: '1.0.0', taskId, total: 2, completed: 0, currentSegment: '第一段', segmentIndex: 0, segmentProgress: 50, overallProgress: 25, etaSeconds: 12, status: 'running', error: null });
+    });
+    expect(screen.getByRole('progressbar', { name: '总体导出进度' })).toHaveAttribute('aria-valuenow', '25');
+    expect(screen.getByRole('progressbar', { name: '片段 第一段 进度' })).toHaveAttribute('aria-valuenow', '50');
+    expect(screen.getByText(/约剩余 12 秒/)).toBeInTheDocument();
+
+    await act(async () => {
+      exporting.resolve(batchResult(taskId, [interval('a', 1, 2, '第一段'), interval('b', 3, 4, '第二段')]));
+    });
+    expect(await screen.findByText('导出完成')).toBeInTheDocument();
+  });
+
+  it('cancel kills the backend task and reports the cancelled batch honestly', async () => {
+    const exporting = deferred<ExportBatchResult>();
+    vi.mocked(api.exportSegments).mockImplementationOnce(() => exporting.promise);
+    seedMarks([interval('a', 1, 2, '前段'), interval('b', 3, 4, '后段')]);
+    render(<MarksPage />);
+    await loaded();
+    readyPlayer();
+    fireEvent.click(screen.getByRole('checkbox', { name: '导出 前段' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: '导出 后段' }));
+    fireEvent.click(exportButton());
+    await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(1));
+    const taskId = vi.mocked(api.exportSegments).mock.calls[0]![0];
+
+    fireEvent.click(screen.getByRole('button', { name: '取消导出' }));
+    expect(api.cancelExport).toHaveBeenCalledWith(taskId);
+    // 取消后按钮进入 cancelling 态，不可重复触发。
+    expect(screen.getByRole('button', { name: '取消导出' })).toBeDisabled();
+
+    const batchMarks = [interval('a', 1, 2, '前段'), interval('b', 3, 4, '后段')];
+    await act(async () => {
+      exporting.resolve(batchResult(taskId, batchMarks, { 1: { path: null, error: '导出已取消' } }, true));
+    });
+expect(await screen.findByText(/导出已取消：完成 1 个，1 个未导出/)).toBeInTheDocument();
+expect(screen.getByRole('button', { name: '重试未完成（1）' })).toBeInTheDocument();
+  });
+
+  it('retries only incomplete segments with the original array indices and filenames', async () => {
+    const batchMarks = [interval('a', 1, 2, '好段'), interval('b', 3, 4, '坏段')];
+    vi.mocked(api.exportSegments).mockImplementationOnce(async (taskId) =>
+      batchResult(taskId, batchMarks, { 1: { path: null, error: '编码失败' } }));
+    seedMarks(batchMarks);
+    render(<MarksPage />);
+    await loaded();
+    readyPlayer();
+    fireEvent.click(screen.getByRole('checkbox', { name: '导出 好段' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: '导出 坏段' }));
+    fireEvent.click(exportButton());
+    await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/1 个片段导出失败/);
+
+    fireEvent.click(screen.getByRole('button', { name: '重试未完成（1）' }));
+    await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(2));
+    const retryCall = vi.mocked(api.exportSegments).mock.calls[1]!;
+    // 同一 marks 数组（坐标系不变）+ 原数组下标 selection → 文件名与首批一致。
+    expect(retryCall[2]).toHaveLength(2);
+    expect(retryCall[5]).toEqual([1]);
+    expect(await screen.findByText('导出完成')).toBeInTheDocument();
+  });
+
+  it('overwrite conflicts pause export behind a confirm dialog; declining aborts cleanly', async () => {
+    vi.mocked(api.checkExportOverwrites).mockResolvedValue(['video_001_好段.mp4']);
+    seedMarks([interval('a', 1, 2, '好段')]);
+    render(<MarksPage />);
+    await loaded();
+    readyPlayer();
+    fireEvent.click(screen.getByRole('checkbox', { name: '导出 好段' }));
+    fireEvent.click(exportButton());
+await waitFor(() => expect(screen.getByText(/video_001_好段\.mp4/)).toBeInTheDocument());
+    expect(api.exportSegments).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '放弃导出' }));
+    await waitFor(() => expect(screen.queryByText(/video_001_好段\.mp4/)).not.toBeInTheDocument());
+    expect(api.exportSegments).not.toHaveBeenCalled();
+    expect(exportButton()).not.toBeDisabled();
+
+    // 重新导出并确认覆盖 → 真正发起请求。
+    fireEvent.click(exportButton());
+    await waitFor(() => expect(screen.getByRole('button', { name: '覆盖并继续' })).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: '覆盖并继续' }));
+    await waitFor(() => expect(api.exportSegments).toHaveBeenCalledTimes(1));
   });
 });

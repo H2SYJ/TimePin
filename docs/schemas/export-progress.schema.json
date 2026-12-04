@@ -1,0 +1,129 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://timepin/schemas/export-progress.schema.json",
+  "title": "export://progress event payload and export_segments result (schema 1.0.0)",
+  "description": "Wire contract for segment-export progress events emitted on the Tauri event channel `export://progress`, plus the `export_segments` command result. Consumers must filter events by taskId (multiple batches may interleave). overallProgress is monotonically non-decreasing within a batch; 100 only appears on the terminal event (status completed/failed/cancelled). A cancelled batch freezes overallProgress at the last actually reported value rather than reaching 100.",
+  "oneOf": [
+    {
+      "$ref": "#/definitions/progressEvent"
+    },
+    {
+      "$ref": "#/definitions/batchResult"
+    }
+  ],
+  "definitions": {
+    "progressEvent": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "taskId",
+        "total",
+        "completed",
+        "overallProgress",
+        "status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "1.0.0"
+        },
+        "taskId": {
+          "type": "string",
+          "description": "Batch identifier; consumers ignore events for other taskIds."
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Segments scheduled in this batch (after validity filtering)."
+        },
+        "completed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Segments fully processed (succeeded or failed). Segments killed by cancellation do not count."
+        },
+        "currentSegment": {
+          "type": ["string", "null"],
+          "description": "Label of the segment currently exporting."
+        },
+        "segmentIndex": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Index into the original marks array passed to export_segments (includes point marks). Stable across retries — retry subsets keep the same array + selection."
+        },
+        "segmentProgress": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Percent of the current segment (0-100). Intermediate emissions are capped at 99.9; 100 only appears on per-segment done events of non-final segments. May be absent for instantaneous stream-copy segments."
+        },
+        "overallProgress": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Batch percent: (completed + current segment fraction) / total. Monotonic; reaches 100 only on the terminal event; frozen at real progress on cancel."
+        },
+        "etaSeconds": {
+          "type": ["number", "null"],
+          "description": "Estimated remaining seconds (wall-clock extrapolation). null when data is insufficient, on cancel, or on terminal events."
+        },
+        "error": {
+          "type": ["string", "null"],
+          "description": "Readable error for a failed segment or a cancelled/failed batch."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "running", "completed", "failed", "cancelled"],
+          "description": "Batch lifecycle. cancelled is emitted when the batch was killed via cancel_export."
+        }
+      }
+    },
+    "batchResult": {
+      "type": "object",
+      "required": ["schemaVersion", "taskId", "cancelled", "outcomes"],
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": {
+          "type": "string",
+          "const": "1.0.0"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "cancelled": {
+          "type": "boolean",
+          "description": "true when the batch ended via cancel_export (remaining segments were not scheduled)."
+        },
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["segmentIndex", "markId", "label", "path", "error"],
+            "additionalProperties": false,
+            "properties": {
+              "segmentIndex": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "markId": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "path": {
+                "type": ["string", "null"],
+                "description": "Absolute path of the exported file; null on failure/cancel."
+              },
+              "error": {
+                "type": ["string", "null"],
+                "description": "Readable error; null on success."
+              }
+            }
+          },
+          "description": "Per-segment results in marks-array order; a failed segment does not stop following segments."
+        }
+      }
+    }
+  }
+}

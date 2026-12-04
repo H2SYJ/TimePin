@@ -40,6 +40,9 @@ pub fn run() {
                 crate::commands::recognition::RecognitionState::new(app.handle());
             app.manage(recognition_state);
 
+            // 导出任务注册表：支持按 task_id 中途取消
+            app.manage(crate::commands::formats::ExportTaskRegistry::new());
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -60,6 +63,8 @@ pub fn run() {
             crate::commands::formats::generate_txt_chapters,
             crate::commands::formats::generate_csv_markers,
             crate::commands::formats::export_segments,
+            crate::commands::formats::cancel_export,
+            crate::commands::formats::check_export_overwrites,
             crate::commands::plugins::import_plugin,
             crate::commands::plugins::get_plugins,
             crate::commands::plugins::reload_plugins,

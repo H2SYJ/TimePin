@@ -139,7 +139,32 @@ export interface ExportProgressEvent {
   total: number;
   completed: number;
   currentSegment: string | null;
-  status: 'pending' | 'running' | 'completed' | 'failed';
+  /** 当前片段在原始 marks 数组中的下标（含时间点），重试子集时保持稳定 */
+  segmentIndex: number | null;
+  /** 当前片段百分比 0–100；流复制瞬时完成时可能没有中间值 */
+  segmentProgress: number | null;
+  /** 批次总体百分比 0–100：单调不减；100% 只出现在批次收尾事件；取消时定格在真实进度 */
+  overallProgress: number;
+  /** 估计剩余秒数；数据不足、取消或已结束时为 null */
+  etaSeconds: number | null;
+  error: string | null;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+}
+
+export interface ExportSegmentOutcome {
+  segmentIndex: number;
+  markId: string;
+  label: string;
+  path: string | null;
+  error: string | null;
+}
+
+/** `export_segments` 命令返回体：单段失败不再中断整批 */
+export interface ExportBatchResult {
+  schemaVersion: string;
+  taskId: string;
+  cancelled: boolean;
+  outcomes: ExportSegmentOutcome[];
 }
 
 /** ========== 插件系统类型（M2） ========== */
